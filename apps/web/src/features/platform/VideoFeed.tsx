@@ -5,7 +5,8 @@ import { Bookmark, Check, Heart, MessageCircle, MoreHorizontal, Pause, Play, Rep
 import type { Comment, ContentReportReason, FeedResponse, Video } from "@nerloq/shared";
 import { api, ApiClientError, resolveMediaUrl } from "../../lib/api";
 import { useAuth } from "../auth/AuthContext";
-import { resolveExternalVideoEmbed } from "../../lib/external-video";
+import { resolveExternalVideoEmbed, resolveExternalVideoFile } from "../../lib/external-video";
+import { connectRealtime } from "../../lib/realtime";
 
 type FollowState = "loading" | "none" | "following" | "requested" | "blocked" | "own";
 
@@ -17,9 +18,20 @@ function followCacheKey(viewerId: string, creatorId: string): string {
 
 export function VideoFeed({ type, videoId, immersive = false }: { readonly type: "for_you" | "following"; readonly videoId?: string; readonly immersive?: boolean }): React.JSX.Element {
   const { state } = useAuth();
+  const viewerId = state.status === "signed-in" ? state.user.id : "";
+  const consumedStorageKey = `nerloq:feed-consumed:v2:${viewerId || "anonymous"}:${type}`;
+  const cycleStorageKey = `nerloq:feed-cycle:v1:${viewerId || "anonymous"}:${type}`;
   const [videos, setVideos] = React.useState<Video[]>([]);
+  const videosRef = React.useRef<Video[]>([]);
+  React.useEffect(() => { videosRef.current = videos; }, [videos]);
   const cursorRef = React.useRef<string | null>(null);
-  const seenVideoIdsRef = React.useRef<Set<string>>(new Set());
+  const consumedVideoIdsRef = React.useRef<Set<string>>(new Set());
+  const sinceRefreshConsumedIdsRef = React.useRef<Set<string>>(new Set());
+  const feedWatermarkRef = React.useRef<string>(new Date().toISOString());
+  const activeVideoIdRef = React.useRef<string | null>(null);
+  const pendingNewVideoIdsRef = React.useRef<Set<string>>(new Set());
+  const pollingNewVideosRef = React.useRef(false);
+  const refreshingRef = React.useRef(false);
   const feedRef = React.useRef<HTMLDivElement>(null);
   const [hasMore, setHasMore] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
@@ -28,7 +40,7 @@ export function VideoFeed({ type, videoId, immersive = false }: { readonly type:
   const [activeId, setActiveId] = React.useState<string | null>(null);
   const [commentsFor, setCommentsFor] = React.useState<Video | null>(null);
   const [notice, setNotice] = React.useState("");
-  const [playbackSettings, setPlaybackSettings] = React.useState({ autoplay: true, muteByDefault: true });
+  const [playbackSettings, setPlaybackSettings] = React.useState({ autoplay: true, muteByDefault: false });
   const [pendingActions, setPendingActions] = React.useState<Set<string>>(new Set());
 
   React.useEffect(() => {
@@ -40,44 +52,126 @@ export function VideoFeed({ type, videoId, immersive = false }: { readonly type:
     return () => { active = false; };
   }, [state.status]);
 
-  const load = React.useCallback(async (next = false) => {
+  const persistCycleState = React.useCallback(() => {
+    const stateToStore = {
+      version: 1,
+      consumedVideoIds: [...consumedVideoIdsRef.current].slice(-5000),
+      sinceRefreshVideoIds: [...sinceRefreshConsumedIdsRef.current].slice(-5000),
+    };
+    try {
+      window.localStorage.setItem(cycleStorageKey, JSON.stringify(stateToStore));
+      // Keep the old key in sync so older installed builds can still recover
+      // the consumed IDs if a user rolls back the frontend.
+      window.localStorage.setItem(consumedStorageKey, JSON.stringify(stateToStore.consumedVideoIds));
+    } catch {
+      // The in-memory cycle remains usable if browser storage is unavailable.
+    }
+  }, [cycleStorageKey, consumedStorageKey]);
+
+  React.useEffect(() => {
+    consumedVideoIdsRef.current.clear();
+    sinceRefreshConsumedIdsRef.current.clear();
+    cursorRef.current = null;
+    try {
+      const cycle = JSON.parse(window.localStorage.getItem(cycleStorageKey) ?? "null") as unknown;
+      if (typeof cycle === "object" && cycle !== null && "version" in cycle && cycle.version === 1) {
+        const saved = cycle as {
+          consumedVideoIds?: unknown;
+          sinceRefreshVideoIds?: unknown;
+        };
+        if (Array.isArray(saved.consumedVideoIds)) saved.consumedVideoIds
+          .filter((id): id is string => typeof id === "string" && /^[a-f0-9]{24}$/i.test(id)).slice(-5000)
+          .forEach(id => consumedVideoIdsRef.current.add(id));
+        if (Array.isArray(saved.sinceRefreshVideoIds)) saved.sinceRefreshVideoIds
+          .filter((id): id is string => typeof id === "string" && consumedVideoIdsRef.current.has(id)).slice(-5000)
+          .forEach(id => sinceRefreshConsumedIdsRef.current.add(id));
+      } else {
+        // Migrate the consumed-ID array written by the previous feed version.
+        const old = JSON.parse(window.localStorage.getItem(consumedStorageKey) ?? "[]") as unknown;
+        if (Array.isArray(old)) old
+          .filter((id): id is string => typeof id === "string" && /^[a-f0-9]{24}$/i.test(id)).slice(-5000)
+          .forEach(id => consumedVideoIdsRef.current.add(id));
+      }
+    } catch {
+      // A disabled or unavailable storage must not prevent feed loading.
+    }
+  }, [cycleStorageKey, consumedStorageKey]);
+
+  const rememberConsumed = React.useCallback((id: string) => {
+    if (!/^[a-f0-9]{24}$/i.test(id) || consumedVideoIdsRef.current.has(id)) return;
+    consumedVideoIdsRef.current.add(id);
+    sinceRefreshConsumedIdsRef.current.add(id);
+    pendingNewVideoIdsRef.current.delete(id);
+    while (consumedVideoIdsRef.current.size > 5000) {
+      const oldest = consumedVideoIdsRef.current.values().next().value as string | undefined;
+      if (!oldest) break;
+      consumedVideoIdsRef.current.delete(oldest);
+      sinceRefreshConsumedIdsRef.current.delete(oldest);
+    }
+    persistCycleState();
+  }, [persistCycleState]);
+
+  const load = React.useCallback(async (next = false, options?: { readonly refresh?: boolean }) => {
+    const isRefresh = options?.refresh === true;
     if (next) { setLoadingMore(true); setError(""); } else { setLoading(true); setError(""); }
+    let cycleResetNotice = "";
     try {
       if (videoId) {
         const response = await api.video(videoId);
+        videosRef.current = [response.video];
         setVideos([response.video]);
         cursorRef.current = null;
         setHasMore(false);
       } else {
-        const excluded = type === "for_you" && next
-          ? [...seenVideoIdsRef.current]
-          : [];
+        // Refresh excludes videos actually played in this cycle. Pagination also
+        // excludes cards already loaded on this page, without consuming them.
+        const loadedIds = next ? videosRef.current.map(item => item.id) : [];
+        const excluded = [...new Set([...loadedIds, ...consumedVideoIdsRef.current])].slice(-5000);
         const response: FeedResponse = await api.feed(
           type,
           next ? cursorRef.current ?? undefined : undefined,
-          excluded
+          excluded,
+          !next,
+          10,
+          10
         );
+        if (!next) feedWatermarkRef.current = response.generatedAt;
 
-        if (type === "for_you") {
-          if (!next) seenVideoIdsRef.current.clear();
-          response.items.forEach(item => seenVideoIdsRef.current.add(item.id));
+        if (response.cycleReset) {
+          consumedVideoIdsRef.current.clear();
+          sinceRefreshConsumedIdsRef.current.clear();
+          persistCycleState();
+          cycleResetNotice = "You've watched all available videos. Your feed is starting a fresh cycle.";
+        } else if (isRefresh) {
+          sinceRefreshConsumedIdsRef.current.clear();
+          persistCycleState();
         }
-        setVideos(current => {
-          if (!next) return [...response.items];
-          const known = new Set(current.map(item => item.id));
-          return [...current, ...response.items.filter(item => !known.has(item.id))];
-        });
+
+        let nextVideos: Video[];
+        if (!next || (next && response.cycleReset)) {
+          pendingNewVideoIdsRef.current.clear();
+          nextVideos = [...response.items];
+        }
+        else {
+          const known = new Set(videosRef.current.map(video => video.id));
+          nextVideos = [...videosRef.current, ...response.items.filter(item => !known.has(item.id))];
+        }
+        videosRef.current = nextVideos;
+        setVideos(nextVideos);
         cursorRef.current = response.pagination.cursor;
         setHasMore(response.pagination.hasMore);
+        if (next && response.cycleReset) {
+          requestAnimationFrame(() => feedRef.current?.scrollTo({ top: 0, behavior: "smooth" }));
+        }
       }
-      setNotice("");
+      setNotice(cycleResetNotice);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The feed could not be loaded.");
     } finally {
       setLoading(false);
       setLoadingMore(false);
     }
-  }, [type, videoId]);
+  }, [type, videoId, persistCycleState]);
 
   React.useEffect(() => {
     let active = true;
@@ -96,6 +190,9 @@ export function VideoFeed({ type, videoId, immersive = false }: { readonly type:
     return () => observer.disconnect();
   }, [hasMore, loadingMore, load, immersive]);
 
+
+  React.useEffect(() => { activeVideoIdRef.current = activeId; }, [activeId]);
+
   React.useEffect(() => {
     if (!videos.length) return;
     const root = immersive ? feedRef.current : null;
@@ -110,13 +207,67 @@ export function VideoFeed({ type, videoId, immersive = false }: { readonly type:
           bestId = (element as HTMLElement).dataset["videoId"] ?? null;
         }
       }
-      if (bestId && bestRatio >= 0.55) setActiveId(bestId);
+      if (bestId && bestRatio >= 0.55) {
+        activeVideoIdRef.current = bestId;
+        setActiveId(bestId);
+      }
       else setActiveId(current => current && [...ratios].some(([element, ratio]) => (element as HTMLElement).dataset["videoId"] === current && ratio < 0.15) ? null : current);
     }, { root, threshold: [0, 0.15, 0.35, 0.55, 0.75, 1] });
     const cards = feedRef.current?.querySelectorAll<HTMLElement>("[data-video-id]") ?? document.querySelectorAll<HTMLElement>("[data-video-id]");
     cards.forEach(card => observer.observe(card));
     return () => observer.disconnect();
   }, [videos, immersive]);
+
+  React.useEffect(() => {
+    if (videoId || loading || loadingMore) return;
+    let mounted = true;
+    const checkForNewUploads = async () => {
+      if (!mounted || document.visibilityState !== "visible" || !activeVideoIdRef.current || pollingNewVideosRef.current) return;
+      pollingNewVideosRef.current = true;
+      try {
+        const watermark = Date.parse(feedWatermarkRef.current);
+        // A small overlap protects against uploads that commit while a poll is in
+        // flight; loaded IDs are excluded, so the overlap cannot duplicate cards.
+        const newerThan = new Date(Math.max(0, (Number.isFinite(watermark) ? watermark : Date.now()) - 15_000)).toISOString();
+        const excluded = [...new Set([...videosRef.current.map(item => item.id), ...consumedVideoIdsRef.current])].slice(-5000);
+        const response = await api.feed(type, undefined, excluded, false, 10, 10, newerThan);
+        if (!mounted) return;
+        // Keep the same watermark while there are more fresh results to drain.
+        // This prevents bursts of more than ten uploads from being skipped.
+        if (!response.pagination.hasMore) feedWatermarkRef.current = response.generatedAt;
+        const known = new Set(videosRef.current.map(item => item.id));
+        const incoming = response.items.filter(item => !known.has(item.id) && !consumedVideoIdsRef.current.has(item.id));
+        if (incoming.length === 0) return;
+        const current = videosRef.current;
+        const activeIndex = current.findIndex(item => item.id === activeVideoIdRef.current);
+        let insertAt = activeIndex >= 0 ? activeIndex + 1 : 0;
+        // Preserve the order of multiple polling batches: newer uploads go after
+        // the already queued live uploads, not in front of an earlier batch.
+        while (insertAt < current.length && pendingNewVideoIdsRef.current.has(current[insertAt]!.id)) insertAt += 1;
+        incoming.forEach(item => pendingNewVideoIdsRef.current.add(item.id));
+        const updated = [...current.slice(0, insertAt), ...incoming, ...current.slice(insertAt)];
+        videosRef.current = updated;
+        setVideos(updated);
+        setNotice(incoming.length === 1 ? "A new video is ready next in your feed." : `${incoming.length} new videos are ready next in your feed.`);
+      } catch {
+        // Live discovery is opportunistic; the main feed remains usable offline.
+      } finally {
+        pollingNewVideosRef.current = false;
+      }
+    };
+    const socket = connectRealtime();
+    const onPublishedVideo = () => { void checkForNewUploads(); };
+    socket.on("video:feed:changed", onPublishedVideo);
+    const timer = window.setInterval(() => { void checkForNewUploads(); }, 5_000);
+    const onVisibilityChange = () => { if (document.visibilityState === "visible") void checkForNewUploads(); };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      mounted = false;
+      socket.off("video:feed:changed", onPublishedVideo);
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [type, videoId, loading, loadingMore]);
 
   async function change(videoIdToChange: string, key: "likedByViewer" | "savedByViewer" | "repostedByViewer", action: "like" | "save" | "repost") {
     if (state.status !== "signed-in") { setNotice("Sign in to interact with videos on NERLOQ."); return; }
@@ -143,27 +294,36 @@ export function VideoFeed({ type, videoId, immersive = false }: { readonly type:
   if (!loading && videos.length === 0) return <section className="feed-empty"><div className="empty-art"><div className="art-orbit orbit-a"/><div className="art-orbit orbit-b"/><div className="art-center"><Play size={26}/></div><span className="art-spark spark-a"/><span className="art-spark spark-b"/></div><span className="eyebrow">A FRESH FRAME</span><h2>{type === "following" ? "Your circle starts here." : "Your feed is finding its rhythm."}</h2><p>{type === "following" ? "Follow creators whose perspective you want in your day. Their new videos will appear here." : "There are no published videos yet. Create the first one, or return when creators share their work."}</p><div className="empty-actions"><Link className="primary-action" to="/create">Create a video</Link><Link className="quiet-action" to="/discover">Explore NERLOQ</Link></div></section>;
 
   function refreshFeed() {
-    if (videoId || loading) return;
-    feedRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    if (videoId || loading || loadingMore) return;
+    // A card is consumed when playback actually starts (or an active embed
+    // finishes loading), including partially watched videos.
+    refreshingRef.current = true;
+    activeVideoIdRef.current = null;
     setActiveId(null);
-    void load(false);
+    feedRef.current?.scrollTo({ top: 0, behavior: "auto" });
+    void load(false, { refresh: true }).finally(() => {
+      refreshingRef.current = false;
+      setActiveId(videosRef.current[0]?.id ?? null);
+    });
   }
 
-  const viewerId = state.status === "signed-in" ? state.user.id : "";
   const activeIndex = videos.findIndex(video => video.id === activeId);
-  return <div ref={feedRef} className={`video-feed${immersive ? " video-feed-immersive" : ""}`} aria-label={type === "following" ? "Following video feed" : "For you video feed"}>
-    {!videoId && <button className="feed-refresh" type="button" onClick={refreshFeed} disabled={loading} aria-label="Refresh video feed">
+  return <div className={`video-feed-shell${immersive ? " video-feed-shell-immersive" : ""}`}>
+    {!videoId && <button className="feed-refresh" type="button" onClick={refreshFeed} disabled={loading || loadingMore} aria-label="Refresh video feed">
       {loading ? "Refreshing…" : "↻ Refresh feed"}
     </button>}
-    {videos.map((video, index) => <VideoCard key={video.id} video={video} viewerId={viewerId} active={activeId === video.id} loadMedia={activeId === video.id || index === activeIndex + 1} preload={activeId === video.id || index === activeIndex + 1 ? "metadata" : "none"} autoplay={playbackSettings.autoplay} muteByDefault={false} onLike={() => void change(video.id, "likedByViewer", "like")} onSave={() => void change(video.id, "savedByViewer", "save")} onRepost={() => void change(video.id, "repostedByViewer", "repost")} onComments={() => setCommentsFor(video)} onShare={shareCount => setVideos(items => items.map(item => item.id === video.id ? { ...item, shareCount } : item))} onNotice={setNotice} onMute={id => { setVideos(items => items.filter(item => item.creator.id !== id)); setNotice("Creator muted. Their videos will no longer appear in your feeds."); }} onBlock={id => { setVideos(items => items.filter(item => item.creator.id !== id)); setNotice("Creator blocked. You can manage blocked accounts in Settings."); }} />)}
+    <div ref={feedRef} className={`video-feed${immersive ? " video-feed-immersive" : ""}`} aria-label={type === "following" ? "Following video feed" : "For you video feed"}>
+    {videos.map((video, index) => <VideoCard key={video.id} video={video} viewerId={viewerId} active={activeId === video.id && !refreshingRef.current} onConsumed={rememberConsumed} loadMedia={activeId === video.id || index === activeIndex + 1} preload={activeId === video.id || index === activeIndex + 1 ? "metadata" : "none"} autoplay={playbackSettings.autoplay} muteByDefault={playbackSettings.muteByDefault} onLike={() => void change(video.id, "likedByViewer", "like")} onSave={() => void change(video.id, "savedByViewer", "save")} onRepost={() => void change(video.id, "repostedByViewer", "repost")} onComments={() => setCommentsFor(video)} onShare={shareCount => setVideos(items => items.map(item => item.id === video.id ? { ...item, shareCount } : item))} onNotice={setNotice} onMute={id => { setVideos(items => items.filter(item => item.creator.id !== id)); setNotice("Creator muted. Their videos will no longer appear in your feeds."); }} onBlock={id => { setVideos(items => items.filter(item => item.creator.id !== id)); setNotice("Creator blocked. You can manage blocked accounts in Settings."); }} />)}
     {hasMore && <div className="feed-more" data-feed-sentinel>{loadingMore ? "Loading more videos…" : error ? <button className="quiet-action" onClick={() => void load(true)}>Retry loading more</button> : ""}</div>}
     {notice && <div className="feed-toast" role="status">{notice}<button aria-label="Dismiss" onClick={() => setNotice("")}><X size={14}/></button></div>}
     {commentsFor && <CommentsDialog video={commentsFor} viewerId={viewerId} onClose={() => setCommentsFor(null)} onComment={() => setVideos(items => items.map(item => item.id === commentsFor.id ? { ...item, commentCount: item.commentCount + 1 } : item))}/>}
+    </div>
   </div>;
 }
 
-function VideoCard({ video, viewerId, active, loadMedia, preload, autoplay, muteByDefault, onLike, onSave, onRepost, onComments, onShare, onNotice, onMute, onBlock }: { video: Video; viewerId: string; active: boolean; loadMedia: boolean; preload: "none" | "metadata"; autoplay: boolean; muteByDefault: boolean; onLike: () => void; onSave: () => void; onRepost: () => void; onComments: () => void; onShare: (count: number) => void; onNotice: (message: string) => void; onMute: (creatorId: string) => void; onBlock: (creatorId: string) => void }): React.JSX.Element {
+function VideoCard({ video, viewerId, active, onConsumed, loadMedia, preload, autoplay, muteByDefault, onLike, onSave, onRepost, onComments, onShare, onNotice, onMute, onBlock }: { video: Video; viewerId: string; active: boolean; onConsumed: (videoId: string) => void; loadMedia: boolean; preload: "none" | "metadata"; autoplay: boolean; muteByDefault: boolean; onLike: () => void; onSave: () => void; onRepost: () => void; onComments: () => void; onShare: (count: number) => void; onNotice: (message: string) => void; onMute: (creatorId: string) => void; onBlock: (creatorId: string) => void }): React.JSX.Element {
   const media = React.useRef<HTMLVideoElement>(null);
+  const externalFrame = React.useRef<HTMLIFrameElement>(null);
   const menu = React.useRef<HTMLDivElement>(null);
   const [muted, setMuted] = React.useState(muteByDefault);
   const [manualPlaying, setManualPlaying] = React.useState<boolean | null>(null);
@@ -178,11 +338,28 @@ function VideoCard({ video, viewerId, active, loadMedia, preload, autoplay, mute
   const [hlsFallback, setHlsFallback] = React.useState(false);
   const [buffering, setBuffering] = React.useState(false);
   const counted = React.useRef(false);
+  const consumed = React.useRef(false);
+  const consume = React.useCallback(() => {
+    if (consumed.current) return;
+    consumed.current = true;
+    onConsumed(video.id);
+  }, [onConsumed, video.id]);
   const paused = manualPlaying === null ? !autoplay : !manualPlaying;
   const isOwn = followState === "own" || viewerId === video.creator.id;
   const isExternal = Boolean(video.externalVideoUrl);
   const isImage = video.media.mimeType.startsWith("image/");
-  const externalEmbed = video.externalVideoUrl ? resolveExternalVideoEmbed(video.externalVideoUrl) : null;
+  const externalEmbed = video.externalVideoUrl ? resolveExternalVideoEmbed(video.externalVideoUrl, { autoplay: active && !paused, muted: muteByDefault }) : null;
+  const externalFileUrl = video.externalVideoUrl ? resolveExternalVideoFile(video.externalVideoUrl) : null;
+  const sendYoutubeCommand = React.useCallback((func: "playVideo" | "pauseVideo" | "mute" | "unMute") => {
+    if (externalEmbed?.provider !== "youtube") return;
+    externalFrame.current?.contentWindow?.postMessage(JSON.stringify({ event: "command", func, args: [] }), "https://www.youtube-nocookie.com");
+  }, [externalEmbed?.provider]);
+
+  React.useEffect(() => {
+    if (!isExternal || externalEmbed?.provider !== "youtube") return;
+    sendYoutubeCommand(active && !paused ? "playVideo" : "pauseVideo");
+    sendYoutubeCommand(muted ? "mute" : "unMute");
+  }, [active, externalEmbed?.provider, isExternal, muted, paused, sendYoutubeCommand]);
 
   React.useEffect(() => {
     queueMicrotask(() => setMuted(muteByDefault));
@@ -208,8 +385,18 @@ function VideoCard({ video, viewerId, active, loadMedia, preload, autoplay, mute
     const node = media.current;
     if (!node) return;
     node.muted = muted;
-    if (active && !paused) void node.play().catch(() => setManualPlaying(false));
-    else node.pause();
+    if (active && !paused) {
+      void node.play().catch(async () => {
+        if (!muted) {
+          // Mobile browsers commonly reject autoplay with sound. Retry muted;
+          // the user's default preference remains unchanged for other cards.
+          node.muted = true;
+          setMuted(true);
+          try { await node.play(); return; } catch { /* show the paused state below */ }
+        }
+        setManualPlaying(false);
+      });
+    } else node.pause();
   }, [active, muted, paused]);
 
   React.useEffect(() => {
@@ -231,6 +418,8 @@ function VideoCard({ video, viewerId, active, loadMedia, preload, autoplay, mute
     if (Hls.isSupported()) {
       const hls = new Hls({
         enableWorker: true,
+        // Give bandwidth to the video currently on screen. The next card may
+        // prepare metadata, but it must not download HLS fragments early.
         autoStartLoad: active,
         capLevelToPlayerSize: true,
         backBufferLength: 20,
@@ -313,7 +502,14 @@ function VideoCard({ video, viewerId, active, loadMedia, preload, autoplay, mute
     if (!node) return;
     const shouldPlay = node.paused;
     setManualPlaying(shouldPlay);
-    if (shouldPlay) void node.play().catch(() => setManualPlaying(false));
+    if (shouldPlay) void node.play().catch(async () => {
+      if (!muted) {
+        node.muted = true;
+        setMuted(true);
+        try { await node.play(); return; } catch { /* retain the paused state */ }
+      }
+      setManualPlaying(false);
+    });
     else node.pause();
   }
 
@@ -329,12 +525,12 @@ function VideoCard({ video, viewerId, active, loadMedia, preload, autoplay, mute
 
   return <article className={`video-card${paused ? " is-paused" : ""}`} data-video-id={video.id} aria-label={`Video by ${video.creator.displayName}`}>
     <div className="video-media-wrap">
-      {isExternal && externalEmbed ? (loadMedia ? <iframe className="video-media video-external-embed" src={externalEmbed.embedUrl} title={`YouTube video by ${video.creator.displayName}`} loading={active ? "eager" : "lazy"} onLoad={() => { if (!counted.current) { counted.current = true; void api.recordView(video.id).catch(() => undefined); } }} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerPolicy="strict-origin-when-cross-origin" allowFullScreen/> : <div className="video-media video-external-placeholder">YouTube video · loads when selected</div>) : isImage ? <img className="video-media video-image-post" src={loadMedia ? resolveMediaUrl(video.media.url) : undefined} alt={video.caption || `Photo by ${video.creator.displayName}`} loading={active ? "eager" : "lazy"} onLoad={() => { if (!counted.current) { counted.current = true; void api.recordView(video.id).catch(() => undefined); } }}/> : <video ref={media} className="video-media" crossOrigin="use-credentials" src={loadMedia && (!video.manifest?.masterUrl || hlsFallback) ? resolveMediaUrl(video.media.url) : undefined} poster={loadMedia ? resolveMediaUrl(video.thumbnailUrl) : undefined} playsInline loop preload={preload} muted={muted} onClick={togglePlayback} onLoadedMetadata={event => setDuration(event.currentTarget.duration || duration)} onTimeUpdate={event => updateTime(event.currentTarget)} onLoadStart={() => setBuffering(true)} onWaiting={() => setBuffering(true)} onStalled={() => setBuffering(true)} onPlaying={() => setBuffering(false)} onCanPlay={() => setBuffering(false)} onSeeking={() => setBuffering(true)} onSeeked={() => setBuffering(false)} onError={() => { setBuffering(false); if (video.manifest?.masterUrl && !hlsFallback) setHlsFallback(true); else setMediaError(true); }} aria-label={`Video: ${video.caption || `by ${video.creator.displayName}`}`}/>}
+      {isExternal && externalEmbed ? (loadMedia ? <iframe ref={externalFrame} key={video.id} className="video-media video-external-embed" src={externalEmbed.embedUrl} title={`${externalEmbed.provider === "youtube" ? "YouTube" : externalEmbed.provider === "vimeo" ? "Vimeo" : "Dailymotion"} video by ${video.creator.displayName}`} loading={active ? "eager" : "lazy"} onLoad={() => { if (active) consume(); if (externalEmbed.provider === "youtube") { sendYoutubeCommand(muted ? "mute" : "unMute"); if (active && !paused) sendYoutubeCommand("playVideo"); } if (!counted.current) { counted.current = true; void api.recordView(video.id).catch(() => undefined); } }} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerPolicy="strict-origin-when-cross-origin" allowFullScreen/> : <div className="video-media video-external-placeholder">External video · loads when selected</div>) : isImage ? <img className="video-media video-image-post" src={loadMedia ? resolveMediaUrl(video.media.url) : undefined} alt={video.caption || `Photo by ${video.creator.displayName}`} loading={active ? "eager" : "lazy"} onLoad={() => { if (active) consume(); if (!counted.current) { counted.current = true; void api.recordView(video.id).catch(() => undefined); } }}/> : <video ref={media} className="video-media" crossOrigin={externalFileUrl ? undefined : "use-credentials"} src={loadMedia ? (externalFileUrl ?? ((!video.manifest?.masterUrl || hlsFallback) ? resolveMediaUrl(video.media.url) : undefined)) : undefined} poster={loadMedia ? resolveMediaUrl(video.thumbnailUrl) : undefined} playsInline loop preload={preload} muted={muted} onClick={togglePlayback} onLoadedMetadata={event => setDuration(event.currentTarget.duration || duration)} onTimeUpdate={event => updateTime(event.currentTarget)} onLoadStart={() => setBuffering(true)} onWaiting={() => setBuffering(true)} onStalled={() => setBuffering(true)} onPlaying={() => { setBuffering(false); consume(); }} onCanPlay={() => setBuffering(false)} onSeeking={() => setBuffering(true)} onSeeked={() => setBuffering(false)} onError={() => { setBuffering(false); if (video.manifest?.masterUrl && !hlsFallback) setHlsFallback(true); else setMediaError(true); }} aria-label={`Video: ${video.caption || `by ${video.creator.displayName}`}`}/>}
       {buffering && active && !mediaError && <div className="video-buffering" role="status" aria-label="Loading video"><span/></div>}
       {mediaError && <div className="video-media-error" role="alert"><span>Media unavailable</span><button className="quiet-action" onClick={() => { setMediaError(false); media.current?.load(); }}>Try again</button></div>}
       {!isExternal && !isImage && <button className="video-play-toggle" onClick={togglePlayback} aria-label={paused ? "Play video" : "Pause video"}>{paused ? <Play size={24}/> : <Pause size={21}/>}</button>}
       {!isExternal && !isImage && <div className="video-progress"><span style={{ width: `${progress}%` }}/><input type="range" min="0" max="100" step="0.1" value={progress} onChange={event => { const node = media.current; if (!node || !node.duration) return; node.currentTime = Number(event.target.value) / 100 * node.duration; setProgress(Number(event.target.value)); }} aria-label="Video progress"/></div>}
-      <div className="video-top-tools"><span className="feed-badge">{isExternal ? "NERLOQ / YOUTUBE" : isImage ? "NERLOQ / PHOTO" : "NERLOQ / VIDEO"}</span>{!isExternal && !isImage && <button className="video-sound" onClick={() => setMuted(value => !value)} aria-label={muted ? "Unmute video" : "Mute video"}>{muted ? <VolumeX size={17}/> : <Volume2 size={17}/>}</button>}</div>
+      <div className="video-top-tools"><span className="feed-badge">{isExternal ? externalEmbed?.provider.toUpperCase() ?? "EXTERNAL VIDEO" : isImage ? "PHOTO" : "VIDEO"}</span>{(!isExternal || Boolean(externalFileUrl) || externalEmbed?.provider === "youtube") && !isImage && <button className="video-sound" onClick={() => setMuted(value => { const next = !value; if (externalEmbed?.provider === "youtube") sendYoutubeCommand(next ? "mute" : "unMute"); return next; })} aria-label={muted ? "Unmute video" : "Mute video"} title={muted ? "Tap to enable sound" : "Mute video"}>{muted ? <VolumeX size={17}/> : <Volume2 size={17}/>}</button>}</div>
       <div className="video-gradient"/>
       <div className="video-copy"><div className="video-creator-row"><Link to={`/u/${encodeURIComponent(video.creator.username)}`} className="video-avatar">{video.creator.avatarUrl ? <img src={resolveMediaUrl(video.creator.avatarUrl)} alt=""/> : video.creator.displayName.slice(0, 1).toUpperCase()}</Link><Link to={`/u/${encodeURIComponent(video.creator.username)}`} className="video-creator-name">{video.creator.displayName}{video.creator.verified && <Check size={13}/>}<small>@{video.creator.username}</small></Link>{!isOwn && <button className={`follow-chip ${followState === "following" || followState === "requested" ? "following" : ""}`} disabled={followBusy || followState === "loading" || followState === "blocked"} aria-busy={followBusy || followState === "loading"} aria-label={followState === "following" ? "Unfollow creator" : followState === "requested" ? "Cancel follow request" : "Follow creator"} onClick={() => void follow()}>{followBusy ? "…" : followState === "loading" ? "" : followState === "following" ? "Following" : followState === "requested" ? "Requested" : followState === "blocked" ? "Unavailable" : "Follow"}</button>}</div><p className="video-caption">{video.caption}</p>{video.hashtags.length > 0 && <div className="video-tags">{video.hashtags.map(tag => <Link key={tag.tag} to={`/tag/${encodeURIComponent(tag.tag)}`}>#{tag.tag}</Link>)}</div>}<div className="video-soundline"><span className="sound-disc">♪</span>{video.sound ? <a href={resolveMediaUrl(video.sound.audioUrl)} target="_blank" rel="noreferrer">{video.sound.title} · {video.sound.artistName}</a> : <span>Original sound · @{video.creator.username}</span>}</div>{video.productLinks.length > 0 && <div className="video-product-hint">{video.productLinks.map(product => <a key={product.id} href={product.url} target="_blank" rel="noreferrer">{product.title}<span>↗</span></a>)}</div>}</div>
       <div className="video-rail"><button className={video.likedByViewer ? "chosen" : ""} onClick={onLike} aria-label={video.likedByViewer ? "Unlike video" : "Like video"}><Heart size={22} fill={video.likedByViewer ? "currentColor" : "none"}/><span>{count(video.likeCount)}</span></button><button onClick={onComments} aria-label="Open comments"><MessageCircle size={22}/><span>{count(video.commentCount)}</span></button><button className={video.repostedByViewer ? "chosen" : ""} onClick={onRepost} aria-label={video.repostedByViewer ? "Undo repost" : "Repost video"}><Repeat2 size={22}/><span>{count(video.repostCount)}</span></button><button className={video.savedByViewer ? "chosen" : ""} onClick={onSave} aria-label={video.savedByViewer ? "Remove saved video" : "Save video"}><Bookmark size={21} fill={video.savedByViewer ? "currentColor" : "none"}/><span>{count(video.saveCount)}</span></button><button onClick={() => void share()} aria-label="Share video"><Share2 size={20}/><span>{count(video.shareCount)}</span></button><div className="video-menu-wrap" ref={menu}><button onClick={() => setMenuOpen(value => !value)} aria-expanded={menuOpen} aria-label="More video options"><MoreHorizontal size={21}/></button>{menuOpen && <div className="video-menu"><button onClick={() => { setReportOpen(true); setMenuOpen(false); }}>Report video</button>{!isOwn && <><button onClick={() => void muteCreator()}>Mute creator</button><button onClick={() => { setBlockPrompt(true); setMenuOpen(false); }}>Block creator</button></>}</div>}</div></div>

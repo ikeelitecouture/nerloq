@@ -11,6 +11,7 @@ export interface AuthContextValue {
   signIn(identifier: string, password: string): Promise<void>;
   register(input: { email: string; username: string; displayName: string; password: string }): Promise<void>;
   updateProfile(input: { username?: string; displayName?: string; bio?: string; websiteUrl?: string | null; isPrivate?: boolean }): Promise<void>;
+ uploadAvatar(file: File): Promise<void>;
   signOut(): Promise<void>;
 }
 

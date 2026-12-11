@@ -15,19 +15,24 @@ import { UserModel } from "../../infrastructure/models/user.js";
 import { authenticate } from "../../infrastructure/authentication.js";
 import { VideoModel, type VideoDocument, type VideoRecord } from "../../infrastructure/models/video.js";
 import { PlaybackTelemetryModel } from "../../infrastructure/models/playback-telemetry.js";
+import { CreatorVisitModel } from "../../infrastructure/models/creator-visit.js";
 import { FollowModel } from "../../infrastructure/models/follow.js";
 import { VideoReactionModel, type VideoReactionKind } from "../../infrastructure/models/video-reaction.js";
 import { CommentModel } from "../../infrastructure/models/comment.js";
 import { UserBlockModel } from "../../infrastructure/models/user-block.js";
+import { ConversationModel } from "../../infrastructure/models/conversation.js";
+import { UndeliveredMessageModel } from "../../infrastructure/models/undelivered-message.js";
+import { HiddenConversationModel } from "../../infrastructure/models/hidden-conversation.js";
 import { UserMuteModel } from "../../infrastructure/models/user-mute.js";
 import { ContentReportModel, type ReportReason } from "../../infrastructure/models/content-report.js";
 import { UserSettingsModel } from "../../infrastructure/models/user-settings.js";
 import { NotificationModel, type NotificationKind } from "../../infrastructure/models/notification.js";
-import { disconnectRealtimeUser, emitToUser } from "../../infrastructure/realtime/socket.js";
+import { disconnectRealtimeUser, emitToAll, emitToUser } from "../../infrastructure/realtime/socket.js";
 import { userSettingsSchema } from "@nerloq/validation";
 import { inspectVideoMetadata, isSafeCoverImage, isSupportedVideoContent } from "./media-validation.js";
 import { decodeCursor, encodeCursor } from "../../infrastructure/pagination.js";
 import { enqueueVideoProcessing } from "./video-processing-queue.js";
+import { selectDiverseFeed, shuffleFeed } from "./recommendation-ranking.js";
 import { deleteMediaFile, getMediaInfo, getMediaStream, uploadMediaFile } from "../../infrastructure/storage/media-storage.js";
 
 const MEDIA_ROOT = join(process.cwd(), "var", "media");
@@ -154,7 +159,9 @@ function toHashtags(caption: string): string[] { return [...new Set((caption.mat
 
 async function canView(video: VideoDocument, viewerId: string | null): Promise<boolean> {
   if (video.status !== "published") return false;
-  if (!(await UserModel.exists({ _id: video.creatorId, status: "active" }))) return false;
+  const creator = await UserModel.findOne({ _id: video.creatorId, status: "active" }).select("managedByUserId").lean();
+  if (!creator) return false;
+  if (viewerId && creator.managedByUserId?.toString() === viewerId) return true;
   if (viewerId && viewerId !== video.creatorId.toString() && await UserBlockModel.exists({ $or: [{ blockerId: viewerId, blockedId: video.creatorId }, { blockerId: video.creatorId, blockedId: viewerId }] })) return false;
   if (viewerId === video.creatorId.toString()) return true;
   if (video.privacy === "private") return false;
@@ -193,26 +200,58 @@ function cursorFilter(cursor: unknown) {
   return decodeCursor(cursor);
 }
 
+
+async function resolvePublishingCreator(ownerId: string, requestedAccountId?: string): Promise<string | null> {
+  if (!requestedAccountId) return ownerId;
+  if (!/^[a-f0-9]{24}$/i.test(requestedAccountId)) return null;
+  const managed = await UserModel.findOne({ _id: requestedAccountId, managedByUserId: ownerId, isManagedAccount: true, status: "active" }).select("_id").lean();
+  return managed?._id.toString() ?? null;
+}
+
 export const videoRoutes: FastifyPluginAsync = async (app) => {
-  await app.register(multipart, { limits: { fileSize: config.MAX_UPLOAD_BYTES, files: 2, fields: 8, parts: 10 } });
+  if (!app.hasRequestDecorator("parts")) await app.register(multipart, { limits: { fileSize: config.MAX_UPLOAD_BYTES, files: 2, fields: 9, parts: 11 } });
 
   app.get("/profiles/:username", async (request, reply) => {
     const { username } = request.params as { username: string };
     const normalized = username.trim().replace(/^@/, "").toLowerCase();
     if (!/^[a-z0-9._]{3,30}$/.test(normalized)) return fail(reply, 400, "INVALID_USERNAME", "Username is invalid.", request.id);
      const viewerId = await authenticate(request);
-    const user = await UserModel.findOne({ username: normalized, status: "active" }).select("username displayName avatarUrl verified bio websiteUrl isPrivate followerCount followingCount videoCount createdAt");
+    const user = await UserModel.findOne({ username: normalized, status: "active" }).select("username displayName avatarUrl verified bio websiteUrl isPrivate followerCount followingCount videoCount createdAt managedByUserId");
     if (!user) return fail(reply, 404, "PROFILE_UNAVAILABLE", "This profile is unavailable.", request.id);
     const userId = user._id.toString();
-    if (viewerId && viewerId !== userId && await UserBlockModel.exists({ $or: [{ blockerId: viewerId, blockedId: userId }, { blockerId: userId, blockedId: viewerId }] })) return fail(reply, 404, "PROFILE_UNAVAILABLE", "This profile is unavailable.", request.id);
-    const relation = viewerId && viewerId !== userId ? await FollowModel.findOne({ followerId: viewerId, creatorId: userId }).select("status").lean() : null;
+    const isOwner = viewerId === userId || user.managedByUserId?.toString() === viewerId;
+    if (viewerId && !isOwner && await UserBlockModel.exists({ $or: [{ blockerId: viewerId, blockedId: userId }, { blockerId: userId, blockedId: viewerId }] })) return fail(reply, 404, "PROFILE_UNAVAILABLE", "This profile is unavailable.", request.id);
+    const relation = viewerId && !isOwner ? await FollowModel.findOne({ followerId: viewerId, creatorId: userId }).select("status").lean() : null;
     const follows = relation?.status === "active";
-    if (user.isPrivate && viewerId !== userId && !follows) return reply.send(envelope({ profile: { id: userId, username: user.username, displayName: user.displayName, avatarUrl: user.avatarUrl, verified: user.verified, bio: user.bio, websiteUrl: user.websiteUrl, followerCount: user.followerCount ?? 0, followingCount: user.followingCount ?? 0, videoCount: user.videoCount ?? 0, followStatus: relation?.status === "requested" ? "requested" : "none", isOwnProfile: false, isPrivate: true }, videos: [] }, request.id));
-    const privacy = viewerId === userId ? ["public", "followers", "private"] : follows ? ["public", "followers"] : ["public"];
+    if (user.isPrivate && !isOwner && !follows) return reply.send(envelope({ profile: { id: userId, username: user.username, displayName: user.displayName, avatarUrl: user.avatarUrl, verified: user.verified, bio: user.bio, websiteUrl: user.websiteUrl, followerCount: user.followerCount ?? 0, followingCount: user.followingCount ?? 0, videoCount: user.videoCount ?? 0, followStatus: relation?.status === "requested" ? "requested" : "none", isOwnProfile: false, isPrivate: true }, videos: [] }, request.id));
+    const privacy = isOwner ? ["public", "followers", "private"] : follows ? ["public", "followers"] : ["public"];
     const rows = await VideoModel.find({ creatorId: user._id, status: "published", privacy: { $in: privacy } }).sort({ createdAt: -1, _id: -1 }).limit(30);
-    const profile = { id: userId, username: user.username, displayName: user.displayName, avatarUrl: user.avatarUrl, verified: user.verified, bio: user.bio, websiteUrl: user.websiteUrl, followerCount: user.followerCount ?? 0, followingCount: user.followingCount ?? 0, videoCount: user.videoCount ?? 0, followStatus: follows ? "following" : relation?.status === "requested" ? "requested" : "none", isOwnProfile: viewerId === userId, isPrivate: user.isPrivate };
+    const profile = { id: userId, username: user.username, displayName: user.displayName, avatarUrl: user.avatarUrl, verified: user.verified, bio: user.bio, websiteUrl: user.websiteUrl, followerCount: user.followerCount ?? 0, followingCount: user.followingCount ?? 0, videoCount: user.videoCount ?? 0, followStatus: follows ? "following" : relation?.status === "requested" ? "requested" : "none", isOwnProfile: isOwner, isPrivate: user.isPrivate };
     const videos = (await Promise.all(rows.map(video => present(video, viewerId)))).filter(Boolean);
     return reply.send(envelope({ profile, videos }, request.id));
+  });
+
+  app.post("/profiles/:username/visit", { config: { rateLimit: { max: 30, timeWindow: 60_000 } } }, async (request, reply) => {
+    const viewerId = await authenticate(request);
+    if (!viewerId) return fail(reply, 401, "AUTHENTICATION_REQUIRED", "Sign in to personalize your feed.", request.id);
+    const { username } = request.params as { username: string };
+    const normalized = username.trim().replace(/^@/, "").toLowerCase();
+    if (!/^[a-z0-9._]{3,30}$/.test(normalized)) return fail(reply, 400, "INVALID_USERNAME", "Username is invalid.", request.id);
+    const creator = await UserModel.findOne({ username: normalized, status: "active" }).select("_id isPrivate").lean();
+    if (!creator) return fail(reply, 404, "PROFILE_UNAVAILABLE", "This profile is unavailable.", request.id);
+    if (viewerId === creator._id.toString()) return reply.send(envelope({ recorded: false }, request.id));
+    if (await UserBlockModel.exists({ $or: [{ blockerId: viewerId, blockedId: creator._id }, { blockerId: creator._id, blockedId: viewerId }] })) {
+      return fail(reply, 404, "PROFILE_UNAVAILABLE", "This profile is unavailable.", request.id);
+    }
+    if (creator.isPrivate && !(await FollowModel.exists({ followerId: viewerId, creatorId: creator._id, status: "active" }))) {
+      return reply.send(envelope({ recorded: false }, request.id));
+    }
+    await CreatorVisitModel.updateOne(
+      { viewerId, creatorId: creator._id },
+      { $inc: { visitCount: 1 }, $set: { lastVisitedAt: new Date() }, $setOnInsert: { viewerId, creatorId: creator._id, visitCount: 0 } },
+      { upsert: true },
+    );
+    return reply.send(envelope({ recorded: true }, request.id));
   });
 
   app.get("/profiles/:username/followers", async (request, reply) => listProfileRelations(request, reply, "followers"));
@@ -267,10 +306,26 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
     return reply.send(envelope({ tag, items: (await Promise.all(rows.map(video => present(video, viewerId)))).filter(Boolean) }, request.id));
   });
 
-  app.get("/feed", async (request, reply) => {
+  app.route({
+    method: ["GET", "POST"],
+    url: "/feed",
+    handler: async (request, reply) => {
     const viewerId = await authenticate(request);
-     const query = request.query as { cursor?: string; limit?: string; type?: string; excludeVideoIds?: string };
-    const limit = clampPaginationLimit(Number(query.limit) || undefined, 1, 30, 10);
+    const query = (request.method === "POST" ? request.body : request.query) as {
+      cursor?: string;
+      limit?: string | number;
+      type?: string;
+      excludeVideoIds?: string | string[];
+      allowCycleReset?: string | boolean;
+      cycleResetLimit?: string | number;
+      newerThan?: string;
+    };
+    let limit = clampPaginationLimit(Number(query.limit) || undefined, 1, 30, 10);
+    const newerThanDate = typeof query.newerThan === "string" ? new Date(query.newerThan) : null;
+    if (query.newerThan !== undefined && (!newerThanDate || !Number.isFinite(newerThanDate.getTime()))) {
+      return fail(reply, 400, "INVALID_FEED_WATERMARK", "The feed update timestamp is invalid.", request.id);
+    }
+    const freshOnly = newerThanDate !== null;
     const filter = cursorFilter(query.cursor);
     const type = query.type === "following" ? "following" : "for_you";
     const following = viewerId ? await FollowModel.find({ followerId: viewerId, status: "active" }).distinct("creatorId") : [];
@@ -282,77 +337,154 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
       UserBlockModel.find({ blockedId: viewerId }).distinct("blockerId"),
       UserMuteModel.find({ userId: viewerId }).distinct("mutedId"),
     ]).then(groups => groups.flat()) : [];
-    if (hiddenCreators.length) visible = visible.map(condition => ({ ...condition, creatorId: condition["creatorId"] ? { ...(condition["creatorId"] as Record<string, unknown>), $nin: hiddenCreators } : { $nin: hiddenCreators } }));
+    if (hiddenCreators.length) visible = visible.map(condition => ({
+      ...condition,
+      creatorId: condition["creatorId"]
+        ? { ...(condition["creatorId"] as Record<string, unknown>), $nin: hiddenCreators }
+        : { $nin: hiddenCreators },
+    }));
     if (type === "following") {
       if (!viewerId) return fail(reply, 401, "AUTHENTICATION_REQUIRED", "Sign in to view your following feed.", request.id);
       visible.splice(0, visible.length, { creatorId: { $in: following, $nin: hiddenCreators }, $or: [{ privacy: "public" }, { privacy: "followers" }] });
     }
-     const excludedVideoIds = (query.excludeVideoIds ?? "").split(",").filter(publicId).map((id) => new Types.ObjectId(id));
-      const predicates: Record<string, unknown>[] = [
-        { status: "published", $or: visible },
-      ];
-      if (Object.keys(filter).length > 0) predicates.push(filter);
-      if (excludedVideoIds.length > 0) predicates.push({ _id: { $nin: excludedVideoIds } });
-      const queryFilter = predicates.length === 1 ? predicates[0] ?? {} : { $and: predicates };
-      const rows = type === "for_you"
-      ? await VideoModel.aggregate<VideoRecord & { _id: Types.ObjectId }>([
-          { $match: queryFilter },
-          { $sample: { size: limit + 1 } },
-        ])
-      : await VideoModel.find(queryFilter)
+
+    // The client sends consumed IDs on refresh and adds current-page IDs only
+    // for pagination. The POST body keeps large per-user cycles out of URLs.
+    const excludedValues = Array.isArray(query.excludeVideoIds)
+      ? query.excludeVideoIds
+      : (query.excludeVideoIds ?? "").split(",");
+    const clientExcludedIds = [...new Set(excludedValues.filter((id): id is string => typeof id === "string" && publicId(id)))]
+      .slice(-5000)
+      .map((id) => new Types.ObjectId(id));
+    const viewerObjectId = viewerId ? new Types.ObjectId(viewerId) : null;
+    const history = !freshOnly && type === "for_you" && viewerObjectId
+      ? await PlaybackTelemetryModel.find({
+          userId: viewerObjectId,
+          createdAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) },
+        }).sort({ createdAt: -1 }).limit(500).select("videoId watchTimeMs completed").lean()
+      : [];
+    const watchedIds = new Set(history.map((entry) => entry.videoId.toString()));
+    const watchedObjectIds = [...watchedIds].filter(publicId).map((id) => new Types.ObjectId(id));
+
+    const basePredicates: Record<string, unknown>[] = [{ status: "published", $or: visible }];
+    if (Object.keys(filter).length > 0) basePredicates.push(filter);
+    // A live-feed check only returns videos published after the last watermark.
+    // Visibility, block, mute, and privacy predicates remain identical to the main feed.
+    if (newerThanDate) basePredicates.push({ createdAt: { $gt: newerThanDate } });
+    // Playback telemetry is a recommendation signal, not a permanent exclusion.
+    // The client-supplied IDs define the current feed cycle; otherwise videos
+    // watched in a previous cycle could never return when that cycle restarts.
+    const exclusionIds = clientExcludedIds;
+    const makeQueryFilter = (excluded: Types.ObjectId[]) => {
+      const predicates = [...basePredicates];
+      if (excluded.length > 0) predicates.push({ _id: { $nin: excluded } });
+      return predicates.length === 1 ? predicates[0] ?? {} : { $and: predicates };
+    };
+
+    const candidateLimit = type === "for_you" ? 300 : limit + 1;
+    // Live checks are intentionally chronological: the newest eligible upload
+    // should be the very next card after the video the viewer is watching.
+    let candidatePool = freshOnly
+      ? await VideoModel.find(makeQueryFilter(clientExcludedIds))
           .sort({ createdAt: -1, _id: -1 })
-          .limit(limit + 1);
-    const hasMore = rows.length > limit;
-    const page = rows.slice(0, limit);
-    let rankedPage = page;
+          .limit(limit + 1)
+      : type === "for_you"
+        ? await VideoModel.aggregate<VideoRecord & { _id: Types.ObjectId }>([
+            { $match: makeQueryFilter(exclusionIds) },
+            { $sample: { size: candidateLimit } },
+          ])
+        : await VideoModel.find(makeQueryFilter(clientExcludedIds))
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(candidateLimit);
+
+    // Once every eligible unseen video has been served, start a new cycle
+    // rather than leaving the feed empty. This is the only path that allows
+    // older/previously seen videos to return.
+    let cycleReset = false;
+    if (!freshOnly && candidatePool.length === 0 && (query.allowCycleReset === true || query.allowCycleReset === "true")) {
+      // Once the current cycle is exhausted, a normal refresh starts a complete
+      // new cycle. Live-upload checks never reset or replay the feed.
+      candidatePool = type === "for_you"
+        ? await VideoModel.aggregate<VideoRecord & { _id: Types.ObjectId }>([
+            { $match: makeQueryFilter([]) },
+            { $sample: { size: candidateLimit } },
+          ])
+        : await VideoModel.find(makeQueryFilter([]))
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(limit + 1);
+      cycleReset = candidatePool.length > 0;
+    }
+
+    const hasMore = candidatePool.length > limit;
     const tagAffinity = new Map<string, number>();
-    let watchedIds = new Set<string>();
     const creatorAffinity = new Map<string, number>();
     const watchCounts = new Map<string, number>();
     const completedCounts = new Map<string, number>();
     const skipCounts = new Map<string, number>();
-    const followedCreatorIds = new Set(following.map((id) => id.toString()));
+    const followedCreatorIds = new Set<string>(following.map((id) => String(id)));
 
-    if (type === "for_you" && viewerId) {
+    if (!freshOnly && type === "for_you" && viewerObjectId) {
       try {
-        const history = await PlaybackTelemetryModel.find({
-          userId: new Types.ObjectId(viewerId),
-          createdAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) },
-        }).sort({ createdAt: -1 }).limit(300).select("videoId watchTimeMs completed").lean();
-
-        watchedIds = new Set(history.map((entry) => entry.videoId.toString()));
-        for (const entry of history) {
+        const positiveReactions = await VideoReactionModel.find({
+          userId: viewerObjectId,
+          kind: { $in: ["like", "save", "repost"] },
+        }).sort({ createdAt: -1 }).limit(300).select("videoId kind").lean();
+        const reactionWeights = new Map<string, number>();
+        for (const entry of positiveReactions) {
           const id = entry.videoId.toString();
-          watchCounts.set(id, (watchCounts.get(id) ?? 0) + 1);
-          if (entry.completed) {
-            completedCounts.set(id, (completedCounts.get(id) ?? 0) + 1);
+          reactionWeights.set(id, (reactionWeights.get(id) ?? 0) + (entry.kind === "like" ? 2 : entry.kind === "save" ? 2.5 : 1.5));
+        }
+        const commented = await CommentModel.find({
+          authorId: viewerObjectId,
+          status: "visible",
+          createdAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) },
+        }).sort({ createdAt: -1 }).limit(150).select("videoId").lean();
+        const interactedIds = [...new Set([...reactionWeights.keys(), ...commented.map((entry) => entry.videoId.toString())])]
+          .filter(publicId)
+          .map((id) => new Types.ObjectId(id));
+        const interactedVideos = interactedIds.length
+          ? await VideoModel.find({ _id: { $in: interactedIds } }).select("creatorId hashtags").lean()
+          : [];
+        for (const video of interactedVideos) {
+          const id = video._id.toString();
+          const weight = (reactionWeights.get(id) ?? 0) + (commented.some((entry) => entry.videoId.toString() === id) ? 2 : 0);
+          const creator = video.creatorId.toString();
+          creatorAffinity.set(creator, (creatorAffinity.get(creator) ?? 0) + weight);
+          for (const tag of video.hashtags ?? []) {
+            const normalizedTag = tag.replace(/^#/, "").toLowerCase();
+            tagAffinity.set(normalizedTag, (tagAffinity.get(normalizedTag) ?? 0) + weight);
           }
         }
+
+        const creatorVisits = await CreatorVisitModel.find({
+          viewerId: viewerObjectId,
+          lastVisitedAt: { $gte: new Date(Date.now() - 90 * 24 * 60 * 60 * 1000) },
+        }).sort({ lastVisitedAt: -1 }).limit(100).select("creatorId visitCount").lean();
+        for (const visit of creatorVisits) {
+          const creator = visit.creatorId.toString();
+          const visitWeight = Math.min(8, Math.log1p(visit.visitCount) * 2.5);
+          creatorAffinity.set(creator, (creatorAffinity.get(creator) ?? 0) + visitWeight);
+        }
+
         const videoWeights = new Map<string, number>();
         for (const entry of history) {
           const id = entry.videoId.toString();
-          const weight = Math.min(3, Math.log1p(entry.watchTimeMs / 1000)) +
-            (entry.completed ? 2 : 0);
+          watchCounts.set(id, (watchCounts.get(id) ?? 0) + 1);
+          if (entry.completed) completedCounts.set(id, (completedCounts.get(id) ?? 0) + 1);
+          const weight = Math.min(3, Math.log1p(entry.watchTimeMs / 1000)) + (entry.completed ? 2 : 0);
           videoWeights.set(id, Math.max(videoWeights.get(id) ?? 0, weight));
-          if (!entry.completed && entry.watchTimeMs < 3000) {
-            skipCounts.set(id, (skipCounts.get(id) ?? 0) + 1);
-          }
+          if (!entry.completed && entry.watchTimeMs < 3000) skipCounts.set(id, (skipCounts.get(id) ?? 0) + 1);
         }
-        const watched = watchedIds.size
-          ? await VideoModel.find({ _id: { $in: [...watchedIds] } })
-              .select("creatorId hashtags").lean()
+        const watchedVideos = watchedObjectIds.length
+          ? await VideoModel.find({ _id: { $in: watchedObjectIds } }).select("creatorId hashtags").lean()
           : [];
-
-        for (const video of watched) {
+        for (const video of watchedVideos) {
+          const weight = videoWeights.get(video._id.toString()) ?? 1;
           const creator = video.creatorId.toString();
-          creatorAffinity.set(creator, (creatorAffinity.get(creator) ?? 0) + (videoWeights.get(video._id.toString()) ?? 1));
+          creatorAffinity.set(creator, (creatorAffinity.get(creator) ?? 0) + weight);
           for (const tag of video.hashtags ?? []) {
             const normalizedTag = tag.replace(/^#/, "").toLowerCase();
-            tagAffinity.set(
-              normalizedTag,
-              (tagAffinity.get(normalizedTag) ?? 0) +
-                (videoWeights.get(video._id.toString()) ?? 1)
-            );
+            tagAffinity.set(normalizedTag, (tagAffinity.get(normalizedTag) ?? 0) + weight);
           }
         }
       } catch (error) {
@@ -360,9 +492,10 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
       }
     }
 
-    if (type === "for_you" && page.length > 1) {
+    let rankedPage = candidatePool.slice(0, limit);
+    if (!freshOnly && type === "for_you" && candidatePool.length > 0) {
       try {
-        const ids = page.map((video) => video._id);
+        const ids = candidatePool.map((video) => video._id);
         const recent = await PlaybackTelemetryModel.aggregate<{
           _id: Types.ObjectId;
           avgWatchTime: number;
@@ -375,14 +508,9 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
             completionRate: { $avg: { $cond: ["$completed", 1, 0] } },
           } },
         ]);
-
-        const signals = new Map(recent.map((item) => [
-          item._id.toString(),
-          item,
-        ]));
+        const signals = new Map<string, { _id: Types.ObjectId; avgWatchTime: number; completionRate: number }>(recent.map((item) => [item._id.toString(), item]));
         const now = Date.now();
-
-        const score = (video: typeof page[number]): number => {
+        const score = (video: typeof candidatePool[number]): number => {
           const ageHours = Math.max(0, (now - new Date(video.createdAt).getTime()) / 3600000);
           const signal = signals.get(video._id.toString());
           const matchingTags = (video.hashtags ?? []).reduce((total, tag) => {
@@ -390,85 +518,65 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
             return total + Math.min(2, Math.log1p(affinity));
           }, 0);
           const creatorId = video.creatorId.toString();
-          const creatorScore = Math.min(
-            3,
-            Math.log1p(creatorAffinity.get(creatorId) ?? 0)
-          );
-          const explorationBoost =
-            watchedIds.size > 0 && !creatorAffinity.has(creatorId) ? 1.5 : 0;
-          const repeatPenalty = Math.min(
-            7,
-            (watchCounts.get(video._id.toString()) ?? 0) * 2
-          );
-          const completedPenalty = Math.min(
-            3,
-            (completedCounts.get(video._id.toString()) ?? 0) * 1.5
-          );
-          const skipPenalty = Math.min(
-            4,
-            (skipCounts.get(video._id.toString()) ?? 0) * 2
-          );
-          const followBoost = followedCreatorIds.has(video.creatorId.toString()) ? 1.25 : 0;
-          const personalBoost = followBoost + explorationBoost + (watchedIds.size
-            ? (matchingTags * 1.5) + creatorScore - repeatPenalty - completedPenalty - skipPenalty
-            : 0);
-          return (
-            personalBoost +
-            2 * Math.log1p(video.likeCount ?? 0) +
-            1.5 * Math.log1p(video.commentCount ?? 0) +
-            2.5 * Math.log1p(video.repostCount ?? 0) +
-            2 * Math.log1p(video.shareCount ?? 0) +
-            2 * Math.log1p(video.saveCount ?? 0) +
-            0.5 * Math.log1p(video.viewCount ?? 0) +
-            2 * (signal?.completionRate ?? 0) +
-            Math.min(2, (signal?.avgWatchTime ?? 0) / 30000) +
-            3 / (1 + ageHours / 12) +
-            (ageHours <= 6 && (video.viewCount ?? 0) < 100 ? 1 : 0) +
-            (ageHours <= 6 && (video.viewCount ?? 0) < 100 ? 1 : 0)
-          );
+          const creatorScore = Math.min(4, Math.log1p(creatorAffinity.get(creatorId) ?? 0) * 1.5);
+          const followBoost = followedCreatorIds.has(creatorId) ? 5 : 0;
+          const repeatPenalty = Math.min(7, (watchCounts.get(video._id.toString()) ?? 0) * 2);
+          const completedPenalty = Math.min(3, (completedCounts.get(video._id.toString()) ?? 0) * 1.5);
+          const skipPenalty = Math.min(4, (skipCounts.get(video._id.toString()) ?? 0) * 2);
+          const personalBoost = followBoost + creatorScore + matchingTags * 1.5 - repeatPenalty - completedPenalty - skipPenalty;
+          return personalBoost
+            + 2 * Math.log1p(video.likeCount ?? 0)
+            + 1.5 * Math.log1p(video.commentCount ?? 0)
+            + 2.5 * Math.log1p(video.repostCount ?? 0)
+            + 2 * Math.log1p(video.shareCount ?? 0)
+            + 2 * Math.log1p(video.saveCount ?? 0)
+            + 0.5 * Math.log1p(video.viewCount ?? 0)
+            + 2 * (signal?.completionRate ?? 0)
+            + Math.min(2, (signal?.avgWatchTime ?? 0) / 30000)
+            + 3 / (1 + ageHours / 12)
+            + (ageHours <= 6 && (video.viewCount ?? 0) < 100 ? 1 : 0);
         };
 
-        const remaining = [...page].sort((a, b) => score(b) - score(a));
-        const selected: typeof page = [];
-        const creatorCounts = new Map<string, number>();
-
-        while (remaining.length) {
-          remaining.sort((a, b) => {
-            const aCount = creatorCounts.get(a.creatorId.toString()) ?? 0;
-            const bCount = creatorCounts.get(b.creatorId.toString()) ?? 0;
-            return (score(b) - 3 * bCount) - (score(a) - 3 * aCount);
-          });
-          const next = remaining.shift();
-          if (!next) break;
-          selected.push(next);
-          const creator = next.creatorId.toString();
-          creatorCounts.set(creator, (creatorCounts.get(creator) ?? 0) + 1);
-        }
-        rankedPage = selected;
+        // Followed creators are always in the priority cohort. The strongest
+        // five non-followed affinities are also included when real viewing,
+        // likes, saves, reposts, or comments show sustained interest.
+        const strongInterestCreators = [...creatorAffinity.entries()]
+          .filter(([creator, affinity]) => !followedCreatorIds.has(creator) && affinity >= 2)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 5)
+          .map(([creator]) => creator);
+        const priorityCreatorIds = new Set<string>([...followedCreatorIds, ...strongInterestCreators]);
+        rankedPage = selectDiverseFeed({
+          candidates: candidatePool,
+          limit,
+          creatorId: (video) => video.creatorId.toString(),
+          score,
+          priorityCreatorIds,
+          creatorAffinity,
+        });
       } catch (error) {
-        request.log.warn({ err: error }, "Recommendation signals unavailable; using chronological feed order.");
+        request.log.warn({ err: error }, "Recommendation ranking unavailable; using fresh candidate order.");
+        rankedPage = candidatePool.slice(0, limit);
       }
     }
 
-    // For You candidates are sampled across the eligible collection.
-    // Shuffle the selected batch so recommendation scores do not force
-    // a fixed order within the sampled results.
-    if (type === "for_you" && rankedPage.length > 1) {
-      for (let i = rankedPage.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [rankedPage[i], rankedPage[j]] = [rankedPage[j]!, rankedPage[i]!];
-      }
-    }
-
+    if (type === "for_you" && !freshOnly) rankedPage = shuffleFeed(rankedPage);
     const items = (await Promise.all(rankedPage.map((video) => present(video, viewerId)))).filter(Boolean);
-     const last = page.at(-1);
-     return reply.send(envelope({ feedType: type, generatedAt: new Date().toISOString(), items, pagination: { cursor: type === "following" && hasMore && last ? encodeCursor(last.createdAt, last._id) : null, hasMore, limit } }, request.id));
+    const last = candidatePool.at(Math.min(limit, candidatePool.length) - 1);
+    return reply.send(envelope({ feedType: type, generatedAt: new Date().toISOString(), items, cycleReset, pagination: {
+      cursor: type === "following" && hasMore && last ? encodeCursor(last.createdAt, last._id) : null,
+      hasMore,
+      limit,
+    } }, request.id));
+    },
   });
 
    app.post("/videos/external", { config: { rateLimit: { max: 10, timeWindow: 60_000 } } }, async (request, reply) => {
       const userId = await authenticate(request);
       if (!userId) return fail(reply, 401, "AUTHENTICATION_REQUIRED", "Sign in to publish.", request.id);
-      const body = request.body as { url?: string; caption?: string; privacy?: string; commentsAllowed?: boolean };
+      const body = request.body as { url?: string; caption?: string; privacy?: string; commentsAllowed?: boolean; creatorAccountId?: string };
+      const creatorId = await resolvePublishingCreator(userId, body.creatorAccountId);
+      if (!creatorId) return fail(reply, 403, "CREATOR_ACCOUNT_FORBIDDEN", "You cannot publish for this creator account.", request.id);
       let parsed: URL;
       try { parsed = new URL(String(body.url ?? "")); } catch { return fail(reply, 400, "INVALID_YOUTUBE_URL", "Enter a valid YouTube link.", request.id); }
       const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
@@ -478,8 +586,9 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
       const privacy = body.privacy === "followers" || body.privacy === "private" ? body.privacy : "public";
       const canonicalUrl = `https://www.youtube.com/watch?v=${youtubeId}`;
       const checksum = createHash("sha256").update(canonicalUrl).digest("hex");
-      const video = await VideoModel.create({ creatorId: userId, caption: String(body.caption ?? "").trim().slice(0, 2200), hashtags: toHashtags(String(body.caption ?? "")), mediaKey: `youtube-${youtubeId}-${randomUUID()}`, mediaSegments: [], mimeType: "video/youtube", externalVideoUrl: canonicalUrl, mediaSizeBytes: 1, mediaWidth: null, mediaHeight: null, checksum, durationMs: 1, thumbnailKey: null, thumbnailMimeType: null, privacy, commentsAllowed: body.commentsAllowed !== false, allowDownloads: false, status: "published" });
-      const updated = await UserModel.updateOne({ _id: userId, status: "active" }, { $inc: { videoCount: 1 } });
+      const video = await VideoModel.create({ creatorId, caption: String(body.caption ?? "").trim().slice(0, 2200), hashtags: toHashtags(String(body.caption ?? "")), mediaKey: `youtube-${youtubeId}-${randomUUID()}`, mediaSegments: [], mimeType: "video/youtube", externalVideoUrl: canonicalUrl, mediaSizeBytes: 1, mediaWidth: null, mediaHeight: null, checksum, durationMs: 1, thumbnailKey: null, thumbnailMimeType: null, privacy, commentsAllowed: body.commentsAllowed !== false, allowDownloads: false, status: "published" });
+      emitToAll("video:feed:changed", {});
+      const updated = await UserModel.updateOne({ _id: creatorId, status: "active" }, { $inc: { videoCount: 1 } });
       if (updated.matchedCount !== 1) { await VideoModel.deleteOne({ _id: video._id }); return fail(reply, 401, "ACCOUNT_UNAVAILABLE", "Account is unavailable.", request.id); }
       return reply.code(201).send(envelope({ video: await present(video, userId), checksum }, request.id));
     });
@@ -503,6 +612,7 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
     let mediaWidth: number | null = null;
     let mediaHeight: number | null = null;
     let caption = "";
+    let creatorAccountId = "";
     let privacy: "public" | "followers" | "private" = "public";
     let commentsAllowed = true;
     let allowDownloads = false;
@@ -559,6 +669,7 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
           if (mediaKey) throw Object.assign(new Error("Video details must come before the file part."), { statusCode: 400, code: "INVALID_MULTIPART_ORDER" });
            const value = String(part.value ?? "");
            if (part.fieldname === "caption") caption = value.trim().slice(0, 2200);
+           if (part.fieldname === "creatorAccountId") creatorAccountId = value.trim();
            if (part.fieldname === "privacy") {
              if (!["public", "followers", "private"].includes(value)) throw Object.assign(new Error("Choose a valid video audience."), { statusCode: 400, code: "INVALID_PRIVACY" });
              privacy = value as typeof privacy;
@@ -625,9 +736,12 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
         }
       }
 
-      const video = await VideoModel.create({ creatorId: userId, caption, hashtags: toHashtags(caption), mediaKey: publishedMediaKey, mediaSegments, mimeType, mediaSizeBytes: byteSize, mediaWidth, mediaHeight, checksum: checksumHex, durationMs, thumbnailKey, thumbnailMimeType, privacy, commentsAllowed, allowDownloads, status: "published", processingStatus: useCloudStorage && !mimeType.startsWith("image/") ? "pending" : undefined });
+      const creatorId = await resolvePublishingCreator(userId, creatorAccountId || undefined);
+      if (!creatorId) throw Object.assign(new Error("You cannot publish for this creator account."), { statusCode: 403, code: "CREATOR_ACCOUNT_FORBIDDEN" });
+      const video = await VideoModel.create({ creatorId, caption, hashtags: toHashtags(caption), mediaKey: publishedMediaKey, mediaSegments, mimeType, mediaSizeBytes: byteSize, mediaWidth, mediaHeight, checksum: checksumHex, durationMs, thumbnailKey, thumbnailMimeType, privacy, commentsAllowed, allowDownloads, status: "published", processingStatus: useCloudStorage && !mimeType.startsWith("image/") ? "pending" : undefined });
+      emitToAll("video:feed:changed", {});
       createdVideoId = video._id;
-       const ownerUpdate = await UserModel.updateOne({ _id: userId, status: "active" }, { $inc: { videoCount: 1 } });
+       const ownerUpdate = await UserModel.updateOne({ _id: creatorId, status: "active" }, { $inc: { videoCount: 1 } });
        if (ownerUpdate.matchedCount !== 1) throw Object.assign(new Error("Account is unavailable."), { statusCode: 401, code: "ACCOUNT_UNAVAILABLE" });
        ownerCountIncremented = true;
 
@@ -709,14 +823,16 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
   app.get("/me/videos", async (request, reply) => {
     const userId = await authenticate(request);
     if (!userId) return fail(reply, 401, "AUTHENTICATION_REQUIRED", "Sign in to manage your videos.", request.id);
-    const rows = await VideoModel.find({ creatorId: userId, status: "published" }).sort({ createdAt: -1, _id: -1 }).limit(100);
+    const ownedCreatorIds = [new Types.ObjectId(userId), ...await UserModel.find({ managedByUserId: userId, isManagedAccount: true }).distinct("_id")];
+    const rows = await VideoModel.find({ creatorId: { $in: ownedCreatorIds }, status: "published" }).sort({ createdAt: -1, _id: -1 }).limit(100);
     return reply.send(envelope((await Promise.all(rows.map(video => present(video, userId)))).filter(Boolean), request.id));
   });
 
   app.get("/me/analytics", async (request, reply) => {
     const userId = await authenticate(request);
     if (!userId) return fail(reply, 401, "AUTHENTICATION_REQUIRED", "Sign in to view creator analytics.", request.id);
-    const [totals] = await VideoModel.aggregate([{ $match: { creatorId: new Types.ObjectId(userId), status: "published" } }, { $group: { _id: null, videos: { $sum: 1 }, views: { $sum: "$viewCount" }, likes: { $sum: "$likeCount" }, comments: { $sum: "$commentCount" }, shares: { $sum: "$shareCount" }, saves: { $sum: "$saveCount" } } }]);
+    const ownedCreatorIds = [new Types.ObjectId(userId), ...await UserModel.find({ managedByUserId: userId, isManagedAccount: true }).distinct("_id")];
+    const [totals] = await VideoModel.aggregate([{ $match: { creatorId: { $in: ownedCreatorIds }, status: "published" } }, { $group: { _id: null, videos: { $sum: 1 }, views: { $sum: "$viewCount" }, likes: { $sum: "$likeCount" }, comments: { $sum: "$commentCount" }, shares: { $sum: "$shareCount" }, saves: { $sum: "$saveCount" } } }]);
     return reply.send(envelope({ scope: "lifetime", videos: totals?.videos ?? 0, views: totals?.views ?? 0, likes: totals?.likes ?? 0, comments: totals?.comments ?? 0, shares: totals?.shares ?? 0, saves: totals?.saves ?? 0, updatedAt: new Date().toISOString() }, request.id));
   });
 
@@ -725,7 +841,8 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
     if (!userId) return fail(reply, 401, "AUTHENTICATION_REQUIRED", "Sign in to manage this video.", request.id);
     const { videoId } = request.params as { videoId: string };
     if (!publicId(videoId)) return fail(reply, 400, "INVALID_VIDEO_ID", "Video id is invalid.", request.id);
-    const video = await VideoModel.findOneAndUpdate({ _id: videoId, creatorId: userId, status: "published" }, { $set: { status: "removed" } }, { new: true });
+    const ownedCreatorIds = [new Types.ObjectId(userId), ...await UserModel.find({ managedByUserId: userId, isManagedAccount: true }).distinct("_id")];
+    const video = await VideoModel.findOneAndUpdate({ _id: videoId, creatorId: { $in: ownedCreatorIds }, status: "published" }, { $set: { status: "removed" } }, { new: true });
     if (!video) return fail(reply, 404, "VIDEO_UNAVAILABLE", "This video is unavailable or you cannot manage it.", request.id);
      const removeMedia = (key: string) =>
        config.MEDIA_STORAGE_PROVIDER === "local" ? unlink(mediaPath(key)) : deleteMediaFile(key);
@@ -785,7 +902,9 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
         ? "application/vnd.apple.mpegurl"
         : "video/mp2t";
       const cache = video.privacy === "public"
-        ? "public, max-age=86400, immutable"
+        ? (extension === "m3u8"
+          ? "public, max-age=0, must-revalidate"
+          : "public, max-age=31536000, immutable")
         : "private, no-store";
 
       return reply.type(contentType)
@@ -1065,7 +1184,16 @@ export const videoRoutes: FastifyPluginAsync = async (app) => {
       ]);
       disconnectRealtimeUser(userId);
       disconnectRealtimeUser(targetId);
-    } else await UserBlockModel.deleteOne({ blockerId: userId, blockedId: targetId });
+    } else {
+      await UserBlockModel.deleteOne({ blockerId: userId, blockedId: targetId });
+      const conversationIds = await ConversationModel.find({ participantIds: { $all: [userId, targetId] } }).distinct("_id");
+      if (conversationIds.length) {
+        await UndeliveredMessageModel.deleteMany({ conversationId: { $in: conversationIds }, senderId: targetId });
+        await HiddenConversationModel.deleteMany({ userId, conversationId: { $in: conversationIds }, reason: "blocked-start" });
+      }
+      disconnectRealtimeUser(userId);
+      disconnectRealtimeUser(targetId);
+    }
     return reply.send(envelope({ blocked: active }, request.id));
   }
 

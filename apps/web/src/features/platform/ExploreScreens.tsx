@@ -1,5 +1,5 @@
 import React from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { ArrowUpRight, Check, Film, LockKeyhole, MessageCircle, MoreHorizontal, VolumeX, Ban, Volume2 } from "lucide-react";
 import type { Profile, SearchResult, Video } from "@nerloq/shared";
 import { api, resolveMediaUrl } from "../../lib/api";
@@ -9,7 +9,7 @@ function UserTile({ profile }: { profile: Profile }): React.JSX.Element {
 }
 
 function VideoTile({ video }: { video: Video }): React.JSX.Element {
-  return <Link className="explore-video" to={`/video/${encodeURIComponent(video.id)}`}><div className="explore-poster">{video.thumbnailUrl ? <img src={resolveMediaUrl(video.thumbnailUrl)} alt=""/> : <Film size={23}/>}<span>{Math.ceil(video.durationMs / 1000)}s</span></div><strong>{video.caption || "Video without a caption"}</strong><small>by @{video.creator.username} · {video.viewCount.toLocaleString()} views</small></Link>;
+  return <Link className="explore-video" to={`/video/${encodeURIComponent(video.id)}?creator=${encodeURIComponent(video.creator.username)}`}><div className="explore-poster">{video.thumbnailUrl ? <img src={resolveMediaUrl(video.thumbnailUrl)} alt=""/> : <Film size={23}/>}<span>{Math.ceil(video.durationMs / 1000)}s</span></div><strong>{video.caption || "Video without a caption"}</strong><small>by @{video.creator.username} · {video.viewCount.toLocaleString()} views</small></Link>;
 }
 
 function LoadError({ error, retry }: { error: string; retry: () => void }): React.JSX.Element {
@@ -21,6 +21,8 @@ function hostname(value: string): string {
 }
 
 export function PublicProfilePage({ username }: { username: string }): React.JSX.Element {
+  const location = useLocation();
+  const returnTo = (location.state as { returnTo?: unknown } | null)?.returnTo;
   const [profile, setProfile] = React.useState<Profile | null>(null);
   const [videos, setVideos] = React.useState<readonly Video[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -31,6 +33,7 @@ export function PublicProfilePage({ username }: { username: string }): React.JSX
   const [followers, setFollowers] = React.useState(0);
   const [notice, setNotice] = React.useState("");
   const [menuOpen, setMenuOpen] = React.useState(false);
+  const [avatarPreview, setAvatarPreview] = React.useState(false);
   const [relationship, setRelationship] = React.useState<"visible" | "muted" | "blocked">("visible");
 
   const load = React.useCallback(async () => {
@@ -43,12 +46,23 @@ export function PublicProfilePage({ username }: { username: string }): React.JSX
       setRequested(result.profile.followStatus === "requested");
       setFollowers(result.profile.followerCount);
       if (result.profile.followStatus === "blocked" || result.profile.followStatus === "blocked_by") setRelationship("blocked");
+      return true;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Profile could not be loaded.");
+      return false;
     } finally { setLoading(false); }
   }, [username]);
 
-  React.useEffect(() => { let active = true; queueMicrotask(() => { if (active) void load(); }); return () => { active = false; }; }, [load]);
+  React.useEffect(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      void load().then(loaded => {
+        if (active && loaded) void api.recordCreatorVisit(username).catch(() => undefined);
+      });
+    });
+    return () => { active = false; };
+  }, [load, username]);
 
   async function toggleFollow() {
     if (!profile) return;
@@ -82,7 +96,7 @@ export function PublicProfilePage({ username }: { username: string }): React.JSX
   if (!profile) return <div className="feed-state">This profile is unavailable.</div>;
   if (relationship === "blocked") return <section className="content-empty relationship-closed"><Ban size={22}/><h2>@{profile.username} is blocked.</h2><p>You will not see this creator’s videos or activity.</p>{notice && <p className="inline-note" role="status">{notice}</p>}</section>;
 
-  return <div className="public-profile"><section className="public-profile-card"><div className="public-profile-avatar">{profile.avatarUrl ? <img src={resolveMediaUrl(profile.avatarUrl)} alt=""/> : profile.displayName.slice(0, 1).toUpperCase()}</div><div className="public-profile-details"><span className="eyebrow">CREATOR PROFILE</span><h2>{profile.displayName}{profile.verified && <Check size={17}/>}</h2><span className="profile-username">@{profile.username}</span><p>{profile.bio || "Sharing a point of view on NERLOQ."}</p>{profile.websiteUrl && <a className="profile-website" href={profile.websiteUrl} target="_blank" rel="noreferrer">{hostname(profile.websiteUrl)}<ArrowUpRight size={13}/></a>}</div><div className="profile-follow-cta">{!profile.isOwnProfile && <><button className={following || requested ? "quiet-action" : "primary-action"} onClick={() => void toggleFollow()} disabled={busy}>{busy ? "Updating…" : following ? "Following" : requested ? "Requested" : "Follow creator"}</button><Link className="quiet-action" to={`/inbox?to=${encodeURIComponent(profile.id)}&username=${encodeURIComponent(`@${profile.username}`)}`}><MessageCircle size={15}/> Message</Link><div className="profile-more-wrap"><button className="icon-button" onClick={() => setMenuOpen(value => !value)} aria-label="More creator options" aria-expanded={menuOpen}><MoreHorizontal size={18}/></button>{menuOpen && <div className="profile-more-menu"><button onClick={() => void mute()} disabled={busy}><VolumeX size={14}/> Mute creator</button><button onClick={() => void block()} disabled={busy}><Ban size={14}/> Block creator</button></div>}</div></>}</div><div className="public-profile-stats"><div><strong>{followers.toLocaleString()}</strong><span>Followers</span></div><div><strong>{profile.followingCount.toLocaleString()}</strong><span>Following</span></div><div><strong>{videos.length >= 30 ? `${profile.videoCount.toLocaleString()}+` : videos.length.toLocaleString()}</strong><span>Videos</span></div></div>{profile.isPrivate && <div className="private-profile-note"><LockKeyhole size={15}/>{profile.isOwnProfile ? "Your profile is private." : "Private profile · Follow to see this creator’s videos."}</div>}{relationship === "muted" && <div className="private-profile-note"><Volume2 size={15}/>You muted this creator. Their content is hidden from your feeds.</div>}{notice && <p className="inline-note" role="status">{notice}</p>}</section><div className="explore-section-heading"><div><span className="eyebrow">THEIR WORK</span><h2>Videos</h2></div></div>{videos.length ? <div className="explore-video-grid">{videos.map(video => <VideoTile key={video.id} video={video}/>)}</div> : <div className="content-empty"><Film size={17}/><span>{profile.isPrivate && !profile.isOwnProfile && !following ? "Follow this creator to see their videos." : "No videos are available to view here."}</span></div>}</div>;
+  return <div className="public-profile">{typeof returnTo === "string" && returnTo.startsWith("/video/") && <div className="profile-return-row"><Link className="quiet-action profile-return-video" to={returnTo}>← Back to last viewed video</Link></div>}<section className="public-profile-card"><button type="button" className="public-profile-avatar" onClick={() => { if (profile.avatarUrl) setAvatarPreview(true); }} aria-label="Open profile picture" disabled={!profile.avatarUrl}>{profile.avatarUrl ? <img src={resolveMediaUrl(profile.avatarUrl)} alt=""/> : profile.displayName.slice(0, 1).toUpperCase()}</button><div className="public-profile-details"><span className="eyebrow">CREATOR PROFILE</span><h2>{profile.displayName}{profile.verified && <Check size={17}/>}</h2><span className="profile-username">@{profile.username}</span><p>{profile.bio || "Sharing a point of view on NERLOQ."}</p>{profile.websiteUrl && <a className="profile-website" href={profile.websiteUrl} target="_blank" rel="noreferrer">{hostname(profile.websiteUrl)}<ArrowUpRight size={13}/></a>}</div><div className="profile-follow-cta">{!profile.isOwnProfile && <><button className={following || requested ? "quiet-action" : "primary-action"} onClick={() => void toggleFollow()} disabled={busy}>{busy ? "Updating…" : following ? "Following" : requested ? "Requested" : "Follow creator"}</button><Link className="quiet-action" to={`/inbox?to=${encodeURIComponent(profile.id)}&username=${encodeURIComponent(`@${profile.username}`)}`}><MessageCircle size={15}/> Message</Link><div className="profile-more-wrap"><button className="icon-button" onClick={() => setMenuOpen(value => !value)} aria-label="More creator options" aria-expanded={menuOpen}><MoreHorizontal size={18}/></button>{menuOpen && <div className="profile-more-menu"><button onClick={() => void mute()} disabled={busy}><VolumeX size={14}/> Mute creator</button><button onClick={() => void block()} disabled={busy}><Ban size={14}/> Block creator</button></div>}</div></>}</div><div className="public-profile-stats"><div><strong>{followers.toLocaleString()}</strong><span>Followers</span></div><div><strong>{profile.followingCount.toLocaleString()}</strong><span>Following</span></div><div><strong>{videos.length >= 30 ? `${profile.videoCount.toLocaleString()}+` : videos.length.toLocaleString()}</strong><span>Videos</span></div></div>{profile.isPrivate && <div className="private-profile-note"><LockKeyhole size={15}/>{profile.isOwnProfile ? "Your profile is private." : "Private profile · Follow to see this creator’s videos."}</div>}{relationship === "muted" && <div className="private-profile-note"><Volume2 size={15}/>You muted this creator. Their content is hidden from your feeds.</div>}{notice && <p className="inline-note" role="status">{notice}</p>}</section><div className="explore-section-heading"><div><span className="eyebrow">THEIR WORK</span><h2>Videos</h2></div></div>{videos.length ? <div className="explore-video-grid">{videos.map(video => <VideoTile key={video.id} video={video}/>)}</div> : <div className="content-empty"><Film size={17}/><span>{profile.isPrivate && !profile.isOwnProfile && !following ? "Follow this creator to see their videos." : "No videos are available to view here."}</span></div>}{avatarPreview && profile.avatarUrl && <div className="profile-image-lightbox" role="dialog" aria-modal="true" aria-label="Profile picture preview" onClick={() => setAvatarPreview(false)}><button type="button" className="profile-image-lightbox-close" onClick={() => setAvatarPreview(false)} aria-label="Close image preview">×</button><img src={resolveMediaUrl(profile.avatarUrl)} alt={`${profile.displayName} profile picture`} onClick={event => event.stopPropagation()}/></div>}</div>;
 }
 
 export function SearchResultsPage({ query, type = "all" }: { query: string; type?: "all" | "creators" | "videos" | "hashtags" }): React.JSX.Element {
@@ -119,4 +133,21 @@ export function HashtagPage({ tag }: { tag: string }): React.JSX.Element {
   if (loading) return <div className="feed-state"><div className="feed-loader"/><span>Finding #{tag} videos…</span></div>;
   if (error) return <LoadError error={error} retry={() => void load()}/>;
   return <div className="hashtag-page"><div className="hashtag-banner"><span className="eyebrow">COMMUNITY TOPIC</span><h2><span>#</span>{tag}</h2><p>Videos shared with this hashtag.</p></div>{videos.length ? <div className="explore-video-grid">{videos.map(video => <VideoTile key={video.id} video={video}/>)}</div> : <div className="content-empty"><Film size={17}/><span>No public videos use this hashtag yet.</span></div>}</div>;
+}
+
+
+export function DiscoverVideoGrid(): React.JSX.Element {
+  const [videos, setVideos] = React.useState<readonly Video[]>([]);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState("");
+  const load = React.useCallback(async () => {
+    setLoading(true); setError("");
+    try { const result = await api.feed("for_you"); setVideos(result.items); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "Discover videos could not be loaded."); }
+    finally { setLoading(false); }
+  }, []);
+  React.useEffect(() => { void load(); }, [load]);
+  if (loading) return <div className="feed-state"><div className="feed-loader"/><span>Finding videos to discover…</span></div>;
+  if (error) return <LoadError error={error} retry={() => void load()}/>;
+  return videos.length ? <div className="explore-video-grid discover-video-grid">{videos.map(video => <VideoTile key={video.id} video={video}/>)}</div> : <div className="content-empty"><Film size={17}/><span>No public videos are available yet.</span></div>;
 }

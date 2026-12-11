@@ -23,6 +23,7 @@
     "date-fns": "^4.1.0",
     "hls.js": "^1.6.13",
     "lucide-react": "^0.545.0",
+    "livekit-client": "^2.26.2",
     "nanoid": "^5.1.6",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",

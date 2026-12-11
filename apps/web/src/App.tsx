@@ -7,9 +7,13 @@ import { RecoveryScreen } from "./features/auth/RecoveryScreen";
 import { ProfileScreen } from "./features/profile/ProfileScreen";
 import { LegalPages } from "./features/legal/LegalPages";
 import { PlatformScreen } from "./features/platform/PlatformScreen";
+import { OneToOneChatPage } from "./features/platform/OneToOneChatPage";
 import { RealtimeProvider } from "./features/platform/RealtimeProvider";
 import "./index.css";
 import { InstallPrompt } from "./features/platform/InstallPrompt";
+import { CallPage } from "./features/platform/CallPage";
+import { CallInviteRouter } from "./features/platform/CallInviteRouter";
+import { applyThemePreference, readThemePreference, themeChangeEvent } from "./lib/theme";
 
 function HomeRedirect(): React.JSX.Element {
   const { state } = useAuth();
@@ -21,6 +25,21 @@ function NotFoundScreen(): React.JSX.Element {
   const { state } = useAuth();
   if (state.status === "loading") return <div className="boot-screen">Opening your NERLOQ space…</div>;
   return <main className="app-crash" id="main-content" tabIndex={-1}><span className="eyebrow">FRAME NOT FOUND</span><h1>There is nothing here yet.</h1><p>The link may have moved, or the frame may no longer be available.</p><Link className="primary-action" to={state.status === "signed-in" ? "/home" : "/join"}>Return to NERLOQ</Link></main>;
+}
+
+function ThemeSync(): null {
+  React.useEffect(() => {
+    const apply = () => applyThemePreference(readThemePreference());
+    apply();
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    media.addEventListener?.("change", apply);
+    window.addEventListener(themeChangeEvent, apply);
+    return () => {
+      media.removeEventListener?.("change", apply);
+      window.removeEventListener(themeChangeEvent, apply);
+    };
+  }, []);
+  return null;
 }
 
 function RouteFocus(): null {
@@ -60,6 +79,8 @@ export default function App(): React.JSX.Element {
       <InstallPrompt />
       <AuthProvider>
         <RealtimeProvider>
+          <ThemeSync />
+          <CallInviteRouter />
           <AppErrorBoundary>
             <RouteFocus />
             <Routes>
@@ -78,6 +99,8 @@ export default function App(): React.JSX.Element {
               <Route path="/discover" element={<PlatformScreen />} />
               <Route path="/following" element={<PlatformScreen />} />
               <Route path="/inbox" element={<PlatformScreen />} />
+              <Route path="/inbox/:conversationId" element={<OneToOneChatPage />} />
+              <Route path="/calls/:conversationId/:callId/:mode" element={<CallPage />} />
               <Route path="/notifications" element={<PlatformScreen />} />
               <Route path="/studio" element={<PlatformScreen />} />
               <Route path="/settings" element={<PlatformScreen />} />

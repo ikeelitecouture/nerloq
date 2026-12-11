@@ -31,6 +31,11 @@ export function AuthProvider({ children }: { readonly children: React.ReactNode 
       const { user } = await api.updateProfile(input);
       setState({ status: "signed-in", user });
     },
+    async uploadAvatar(file) {
+      await api.uploadAvatar(file);
+      const { user } = await api.me();
+      setState({ status: "signed-in", user });
+    },
     async signOut() {
       try { await api.logout(); } finally { setState({ status: "signed-out", user: null }); }
     },

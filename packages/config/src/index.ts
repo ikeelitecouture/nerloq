@@ -16,6 +16,8 @@ const environmentSchema = z.object({
     .enum(["api", "video-worker"])
     .default("api"),
 
+  NERLOQ_OWNER_EMAIL: z.string().trim().email().optional(),
+
   APP_NAME: z.string().trim().min(1).default("NERLOQ"),
   APP_VERSION: z.string().trim().min(1).default("1.0.0"),
   HOST: z.string().trim().min(1).default("0.0.0.0"),

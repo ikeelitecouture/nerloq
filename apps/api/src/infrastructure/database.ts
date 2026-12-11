@@ -17,12 +17,15 @@ import { UserSettingsModel } from "./models/user-settings.js";
 import { NotificationModel } from "./models/notification.js";
 import { ConversationModel } from "./models/conversation.js";
 import { MessageModel } from "./models/message.js";
+import { UndeliveredMessageModel } from "./models/undelivered-message.js";
+import { HiddenConversationModel } from "./models/hidden-conversation.js";
 import { MediaAssetModel } from "./models/media-asset.js";
 import { UploadSessionModel } from "./models/upload-session.js";
 import { StoryModel } from "./models/story.js";
 import { StoryViewModel } from "./models/story-view.js";
 import { DraftVideoModel } from "./models/draft-video.js";
 import { PlaybackTelemetryModel } from "./models/playback-telemetry.js";
+import { CreatorVisitModel } from "./models/creator-visit.js";
 import {
   config,
   getMongoConnectionOptions,
@@ -182,7 +185,7 @@ class NERLOQDatabaseManager implements DatabaseManager {
         const { uri } = getMongoConnectionOptions();
 
         await mongoose.connect(uri, createMongoOptions());
-        await Promise.all([UserModel.createIndexes(), SessionModel.createIndexes(), VideoModel.createIndexes(), FollowModel.createIndexes(), VideoReactionModel.createIndexes(), CommentModel.createIndexes(), UserBlockModel.createIndexes(), UserMuteModel.createIndexes(), ContentReportModel.createIndexes(), PasswordResetModel.createIndexes(), UserSettingsModel.createIndexes(), NotificationModel.createIndexes(), ConversationModel.createIndexes(), MessageModel.createIndexes(), MediaAssetModel.createIndexes(), UploadSessionModel.createIndexes(), StoryModel.createIndexes(), StoryViewModel.createIndexes(), DraftVideoModel.createIndexes(), PlaybackTelemetryModel.createIndexes()]);
+        await Promise.all([UserModel.createIndexes(), SessionModel.createIndexes(), VideoModel.createIndexes(), FollowModel.createIndexes(), VideoReactionModel.createIndexes(), CommentModel.createIndexes(), UserBlockModel.createIndexes(), UserMuteModel.createIndexes(), ContentReportModel.createIndexes(), PasswordResetModel.createIndexes(), UserSettingsModel.createIndexes(), NotificationModel.createIndexes(), ConversationModel.createIndexes(), MessageModel.createIndexes(), UndeliveredMessageModel.createIndexes(), HiddenConversationModel.createIndexes(), MediaAssetModel.createIndexes(), UploadSessionModel.createIndexes(), StoryModel.createIndexes(), StoryViewModel.createIndexes(), DraftVideoModel.createIndexes(), PlaybackTelemetryModel.createIndexes(), CreatorVisitModel.createIndexes()]);
 
         this.mongoState = "connected";
       } catch (error) {

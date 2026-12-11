@@ -79,7 +79,7 @@ export class AuthService {
     if (!(await verifyPassword(password, passwordHash))) {
       throw new AuthServiceError(401, "INVALID_CREDENTIALS", "Email, username, or password is incorrect.");
     }
-    if (!user) throw new AuthServiceError(401, "INVALID_CREDENTIALS", "Email, username, or password is incorrect.");
+    if (!user || user.isManagedAccount || user.managedByUserId) throw new AuthServiceError(401, "INVALID_CREDENTIALS", "Email, username, or password is incorrect.");
     if (user.status !== "active") {
       throw new AuthServiceError(403, "ACCOUNT_UNAVAILABLE", "This account is not available.");
     }

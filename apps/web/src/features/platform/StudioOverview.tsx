@@ -5,9 +5,9 @@ import type { Video } from "@nerloq/shared";
 import { api, resolveMediaUrl } from "../../lib/api";
 
 type Analytics = Awaited<ReturnType<typeof api.creatorAnalytics>>;
-export function StudioOverview(): React.JSX.Element {
+export function StudioOverview({ creatorAccountId }: { creatorAccountId?: string }): React.JSX.Element {
   const [videos,setVideos]=React.useState<readonly Video[]>([]);const[analytics,setAnalytics]=React.useState<Analytics|null>(null);const[loading,setLoading]=React.useState(true);const[error,setError]=React.useState("");const[removing,setRemoving]=React.useState<string|null>(null);const[notice,setNotice]=React.useState("");
-  const load=React.useCallback(async()=>{setLoading(true);setError("");try{const[content,metrics]=await Promise.all([api.myVideos(),api.creatorAnalytics()]);setVideos(content);setAnalytics(metrics);}catch(cause){setError(cause instanceof Error?cause.message:"Creator data could not be loaded.");}finally{setLoading(false);}},[]);
+  const load=React.useCallback(async()=>{setLoading(true);setError("");try{const[content,metrics]=await Promise.all([api.myVideos(creatorAccountId),api.creatorAnalytics(creatorAccountId)]);setVideos(content);setAnalytics(metrics);}catch(cause){setError(cause instanceof Error?cause.message:"Creator data could not be loaded.");}finally{setLoading(false);}},[creatorAccountId]);
   React.useEffect(()=>{let active=true;queueMicrotask(()=>{if(active)void load();});return()=>{active=false;};},[load]);
   async function remove(video:Video){if(!window.confirm("Remove this video from NERLOQ? This cannot be undone."))return;setRemoving(video.id);setNotice("");try{await api.deleteVideo(video.id);setVideos(items=>items.filter(item=>item.id!==video.id));setNotice("Video removed.");}catch(cause){setNotice(cause instanceof Error?cause.message:"Video could not be removed.");}finally{setRemoving(null);}}
   if(loading)return <div className="studio-overview-loading"><div className="feed-loader"/><span>Loading creator data…</span></div>;

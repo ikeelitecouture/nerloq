@@ -11,6 +11,7 @@ import rateLimit from "@fastify/rate-limit";
 import jwt from "@fastify/jwt";
 import { config, corsOrigins } from "@nerloq/config";
 import { authRoutes } from "./features/auth/routes.js";
+import { avatarRoutes } from "./features/auth/avatar-routes.js";
 import { videoRoutes } from "./features/videos/routes.js";
 import { notificationRoutes } from "./features/notifications/routes.js";
 import { messagingRoutes } from "./features/messaging/routes.js";
@@ -292,6 +293,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   registerCoreRoutes(app);
   app.register(authRoutes, { prefix: "/api/v1/auth" });
+  app.register(avatarRoutes, { prefix: "/api/v1" });
   app.register(videoRoutes, { prefix: "/api/v1" });
   app.register(notificationRoutes, { prefix: "/api/v1" });
   app.register(messagingRoutes, { prefix: "/api/v1" });

@@ -318,6 +318,8 @@ export interface Message {
   readonly editedAt: ISODateString | null;
   readonly deletedAt: ISODateString | null;
   readonly readAt: ISODateString | null;
+  readonly deliveryStatus?: "sent" | "delivered" | "read";
+  readonly reactions?: readonly { readonly userId: ID; readonly emoji: string }[];
 }
 
 export interface Story {
@@ -394,11 +396,13 @@ export interface FeedRequest {
   readonly cursor?: string;
   readonly limit?: number;
   readonly excludeVideoIds?: readonly ID[];
+  readonly newerThan?: ISODateString;
 }
 
 export interface FeedResponse extends PaginatedResult<Video> {
   readonly feedType: "for_you" | "following";
   readonly generatedAt: ISODateString;
+  readonly cycleReset?: boolean;
 }
 
 export interface SearchResult {

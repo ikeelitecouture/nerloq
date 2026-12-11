@@ -1,0 +1,41 @@
+NERLOQ PERFORMANCE + YOUTUBE + PHOTO UPLOAD PATCH
+
+What this patch includes
+1. Keeps the HLS playback work from the earlier patch and fixes the TypeScript issue:
+   resolveMediaUrl() can return undefined, so the HLS player now checks the URL
+   before passing it to hls.js or HTMLMediaElement.src.
+2. Adds optional YouTube link publishing:
+   - Accepts YouTube watch links, youtu.be links, and Shorts links.
+   - Uses YouTube's privacy-enhanced official embed player.
+   - Does not download or re-host YouTube videos.
+   - External players are only mounted when their feed item is selected, reducing
+     unnecessary network work.
+3. Adds photo posts:
+   - JPEG, PNG, and WebP.
+   - 10 MB maximum per photo.
+   - Current image validation permits dimensions up to 2048 x 2048.
+   - Photos are stored using the configured NERLOQ media storage and rendered in
+     the feed as images. They are not sent to the video transcoding worker.
+
+Files in this patch are intended to be extracted into the root of the existing
+NERLOQ repository, replacing files at the same paths.
+
+IMPORTANT TEST STATUS
+- TypeScript/TSX syntax transpilation passed for all modified TypeScript files.
+- A full workspace npm build has NOT been run here because the uploaded source
+  archive does not include node_modules. Run the full build in Termux before
+  committing or deploying.
+- YouTube embedding can still be unavailable if the original YouTube video is
+  private, age-restricted, region-blocked, removed, or has embedding disabled.
+- HLS speed depends on the storage/CDN path, Render service response time,
+  device and network. This patch is not a guarantee of a specific playback speed.
+
+Apply in Termux
+1. Copy this ZIP into your Download folder.
+2. From the repository root run:
+   unzip -o ~/storage/shared/Download/NERLOQ-PERFORMANCE-YOUTUBE-PHOTO-PATCH.zip -d .
+3. Then run:
+   npm run build
+
+Do not push/deploy until npm run build succeeds. If it fails, send the complete
+error output so the exact remaining issue can be corrected.

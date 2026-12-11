@@ -5,9 +5,10 @@ import { useAuth } from "../auth/AuthContext";
 import { resolveMediaUrl } from "../../lib/api";
 
 export function ProfileScreen(): React.JSX.Element {
-  const { state, updateProfile, signOut } = useAuth();
+  const { state, updateProfile, uploadAvatar, signOut } = useAuth();
   const navigate = useNavigate();
   const [saved, setSaved] = React.useState(false);
+  const [avatarOpen, setAvatarOpen] = React.useState(false);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [signingOut, setSigningOut] = React.useState(false);
@@ -39,6 +40,33 @@ export function ProfileScreen(): React.JSX.Element {
     }
   }
 
+  async function handleAvatarUpload(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+      setError("Choose a JPG, PNG, or WebP image.");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setError("Your profile picture must be 5MB or smaller.");
+      return;
+    }
+
+    setBusy(true);
+    setError("");
+    setSaved(false);
+    try {
+      await uploadAvatar(file);
+      setSaved(true);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Profile picture upload failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleSignOut() {
     setSigningOut(true);
     try {
@@ -62,7 +90,22 @@ export function ProfileScreen(): React.JSX.Element {
         <section className="profile-card">
           <div className="profile-card-heading"><span>THE PERSON BEHIND THE FRAME</span><span className="profile-status">ACCOUNT</span></div>
           <div className="identity-block">
-             <div className="avatar-frame" aria-label={`${user.displayName}'s avatar`}><div className="avatar-orbit" />{user.avatarUrl ? <img src={resolveMediaUrl(user.avatarUrl)} alt=""/> : <span>{user.displayName.slice(0, 1).toUpperCase()}</span>}</div>
+             <div className="profile-avatar-control">
+            <button type="button" className="avatar-frame profile-avatar-open" aria-label="View profile picture" onClick={() => user.avatarUrl && setAvatarOpen(true)}>
+              <div className="avatar-orbit" />
+              {user.avatarUrl ? <img src={resolveMediaUrl(user.avatarUrl)} alt="" /> : <span>{user.displayName.slice(0, 1).toUpperCase()}</span>}
+            </button>
+            <label className="profile-avatar-change">
+              {busy ? "Uploading…" : user.avatarUrl ? "Change photo" : "Add photo"}
+              <input type="file" accept="image/jpeg,image/png,image/webp" aria-label="Upload profile picture" disabled={busy} onChange={handleAvatarUpload} />
+            </label>
+          </div>
+          {avatarOpen && user.avatarUrl && (
+            <div className="profile-avatar-lightbox" role="dialog" aria-modal="true" aria-label="Profile picture preview" onClick={() => setAvatarOpen(false)}>
+              <button type="button" className="profile-avatar-close" aria-label="Close preview" onClick={() => setAvatarOpen(false)}>×</button>
+              <img src={resolveMediaUrl(user.avatarUrl)} alt={`${user.displayName}'s profile picture`} onClick={(event) => event.stopPropagation()} />
+            </div>
+          )}
             <div className="identity-copy"><div className="identity-name">{user.displayName}{user.verified && <Check className="verified-icon" size={17} />}</div><div className="identity-handle">@{user.username}</div><p>{user.bio || "Your point of view starts here."}</p></div>
 
           </div>

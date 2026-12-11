@@ -28,6 +28,9 @@ function userRoom(id: string): string { return `user:${id}`; }
 export function emitToUser(userId: string, event: string, payload: unknown): void {
   realtime?.to(userRoom(userId)).emit(event, payload);
 }
+export function emitToAll(event: string, payload: unknown): void {
+  realtime?.emit(event, payload);
+}
 export function emitToConversation(conversationId: string, event: string, payload: unknown): void {
   realtime?.to(conversationRoom(conversationId)).emit(event, payload);
 }
@@ -44,8 +47,8 @@ export function emitToConversationParticipants(conversationId: string, event: st
 async function loadAcceptedRooms(userId: string): Promise<{ room: string; peerId: string }[]> {
   const conversations = await ConversationModel.find({ participantIds: userId, requestStatus: "accepted" }).select("_id participantIds").sort({ updatedAt: -1 }).limit(100).lean();
   if (!conversations.length) return [];
-  const [blockedByMe, blockingMe] = await Promise.all([UserBlockModel.find({ blockerId: userId }).distinct("blockedId"), UserBlockModel.find({ blockedId: userId }).distinct("blockerId")]);
-  const blocked = new Set([...blockedByMe, ...blockingMe].map(id => id.toString()));
+  const blockedByMe = await UserBlockModel.find({ blockerId: userId }).distinct("blockedId");
+  const blocked = new Set(blockedByMe.map(id => id.toString()));
   return conversations.flatMap(row => {
     const peerId = row.participantIds.find(id => id.toString() !== userId)?.toString();
     return peerId && !blocked.has(peerId) ? [{ room: conversationRoom(row._id.toString()), peerId }] : [];
@@ -58,6 +61,20 @@ async function hasActiveSession(userId: string, sessionId: string): Promise<bool
     UserModel.exists({ _id: userId, status: "active" }),
   ]);
   return Boolean(session && user);
+}
+
+function safelyHandleSocketEvent<TArgs extends unknown[]>(
+  app: FastifyInstance,
+  socket: RealtimeSocket,
+  event: string,
+  handler: (...args: TArgs) => Promise<void>,
+): (...args: TArgs) => void {
+  return (...args: TArgs) => {
+    void handler(...args).catch(error => {
+      app.log.error({ err: error, userId: socket.data.userId, event }, "Realtime socket event failed");
+      socket.disconnect(true);
+    });
+  };
 }
 
 export async function attachRealtime(app: FastifyInstance): Promise<void> {
@@ -89,8 +106,9 @@ export async function attachRealtime(app: FastifyInstance): Promise<void> {
     } catch { next(new Error("SESSION_EXPIRED")); }
   });
 
-  io.on("connection", async rawSocket => {
+  io.on("connection", rawSocket => {
     const socket = rawSocket as RealtimeSocket;
+    void (async () => {
     const userId = socket.data.userId;
     const sessionId = socket.data.sessionId;
     socket.data.connectedAt = Date.now();
@@ -123,22 +141,25 @@ export async function attachRealtime(app: FastifyInstance): Promise<void> {
     }, SESSION_REVALIDATION_INTERVAL_MS);
     socket.data.validationTimer.unref?.();
 
-    socket.on("conversation:join", async (input: { conversationId?: unknown }, acknowledge?: (result: { ok: boolean; error?: string }) => void) => {
+    socket.on("conversation:join", safelyHandleSocketEvent(app, socket, "conversation:join", async (input: { conversationId?: unknown }, acknowledge?: (result: { ok: boolean; error?: string }) => void) => {
       if (typeof input?.conversationId !== "string" || !/^[a-f\d]{24}$/i.test(input.conversationId)) { acknowledge?.({ ok: false, error: "INVALID_CONVERSATION" }); return; }
       const conversation = await ConversationModel.findOne({ _id: input.conversationId, participantIds: userId, requestStatus: { $in: ["pending", "accepted"] } }).select("participantIds").lean();
       if (!conversation) { acknowledge?.({ ok: false, error: "CONVERSATION_UNAVAILABLE" }); return; }
       const peerId = conversation.participantIds.find(id => id.toString() !== userId)?.toString();
-      if (!peerId || await UserBlockModel.exists({ $or: [{ blockerId: userId, blockedId: peerId }, { blockerId: peerId, blockedId: userId }] })) { acknowledge?.({ ok: false, error: "CONVERSATION_UNAVAILABLE" }); return; }
+      if (!peerId || await UserBlockModel.exists({ blockerId: userId, blockedId: peerId })) { acknowledge?.({ ok: false, error: "CONVERSATION_UNAVAILABLE" }); return; }
       await socket.join(conversationRoom(input.conversationId));
       if (activeCounts.get(peerId) && conversation.requestStatus === "accepted") socket.emit("presence:update", { userId: peerId, online: true });
       acknowledge?.({ ok: true });
-    });
+    }));
 
     socket.on("conversation:leave", (input: { conversationId?: unknown }) => {
-      if (typeof input?.conversationId === "string" && /^[a-f\d]{24}$/i.test(input.conversationId)) void socket.leave(conversationRoom(input.conversationId));
+      if (typeof input?.conversationId === "string" && /^[a-f\d]{24}$/i.test(input.conversationId)) {
+        const conversationId = input.conversationId;
+        void Promise.resolve().then(() => socket.leave(conversationRoom(conversationId))).catch((error: unknown) => app.log.warn({ err: error, userId }, "Realtime room leave failed"));
+      }
     });
 
-    socket.on("typing:update", async (input: { conversationId?: unknown; typing?: unknown }) => {
+    socket.on("typing:update", safelyHandleSocketEvent(app, socket, "typing:update", async (input: { conversationId?: unknown; typing?: unknown }) => {
       if (typeof input?.conversationId !== "string" || !/^[a-f\d]{24}$/i.test(input.conversationId) || typeof input.typing !== "boolean") return;
       if (!socket.rooms.has(conversationRoom(input.conversationId))) return;
       const now = Date.now();
@@ -149,7 +170,7 @@ export async function attachRealtime(app: FastifyInstance): Promise<void> {
       const peerId = conversation.participantIds.find(id => id.toString() !== userId)?.toString();
       if (!peerId || await UserBlockModel.exists({ $or: [{ blockerId: userId, blockedId: peerId }, { blockerId: peerId, blockedId: userId }] })) return;
       socket.to(conversationRoom(input.conversationId)).emit("typing:update", { conversationId: input.conversationId, userId, typing: input.typing });
-    });
+    }));
 
     socket.on("disconnect", () => {
       if (socket.data.validationTimer) {
@@ -162,6 +183,10 @@ export async function attachRealtime(app: FastifyInstance): Promise<void> {
         io.to(userRoom(userId)).emit("presence:update", { userId, online: false });
         for (const room of socket.data.conversationRooms) io.to(room).emit("presence:update", { userId, online: false });
       } else activeCounts.set(userId, count - 1);
+    });
+    })().catch(error => {
+      app.log.error({ err: error, userId: socket.data.userId }, "Realtime socket setup failed");
+      socket.disconnect(true);
     });
   });
 

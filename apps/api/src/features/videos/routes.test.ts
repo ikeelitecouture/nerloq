@@ -25,6 +25,26 @@ describe("video API authorization and input boundaries", () => {
     expect(response.json().code).toBe("AUTHENTICATION_REQUIRED");
   });
 
+  it("accepts the POST feed query shape while still requiring a session", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/feed",
+      payload: { type: "following", limit: 10, excludeVideoIds: [], allowCycleReset: false, cycleResetLimit: 5 },
+    });
+    expect(response.statusCode).toBe(401);
+    expect(response.json().code).toBe("AUTHENTICATION_REQUIRED");
+  });
+
+  it("rejects malformed live-feed watermarks before querying videos", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/feed",
+      payload: { type: "for_you", limit: 10, excludeVideoIds: [], allowCycleReset: false, newerThan: "not-a-date" },
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().code).toBe("INVALID_FEED_WATERMARK");
+  });
+
   it("rejects malformed video ids before database access", async () => {
     const response = await app.inject({ method: "GET", url: "/api/v1/videos/not-an-object-id" });
     expect(response.statusCode).toBe(400);
@@ -69,6 +89,12 @@ describe("video API authorization and input boundaries", () => {
     expect(invalidSearchType.statusCode).toBe(400);
     expect(invalidSearchType.json().code).toBe("INVALID_SEARCH_TYPE");
     expect(hashtag.statusCode).toBe(400);
+  });
+
+  it("requires a session before recording creator-profile interest", async () => {
+    const response = await app.inject({ method: "POST", url: "/api/v1/profiles/example/visit", payload: {} });
+    expect(response.statusCode).toBe(401);
+    expect(response.json().code).toBe("AUTHENTICATION_REQUIRED");
   });
 
   it("requires a session for inbox listing and message actions", async () => {

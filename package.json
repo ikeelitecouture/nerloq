@@ -2,7 +2,7 @@
   "name": "nerloq",
   "version": "1.0.0",
   "private": true,
-  "description": "NERLOQ — a next-generation social video, messaging, creator, commerce and real-time media platform.",
+  "description": "NERLOQ \u2014 a next-generation social video, messaging, creator, commerce and real-time media platform.",
   "license": "UNLICENSED",
   "author": "NERLOQ",
   "type": "module",
@@ -22,14 +22,16 @@
     "dev": "node scripts/dev.mjs",
     "dev:web": "npm run dev --workspace=@nerloq/web",
     "dev:api": "npm run dev --workspace=@nerloq/api",
-    "build": "npm run build --workspace=@nerloq/shared && npm run build --workspace=@nerloq/validation && npm run build --workspace=@nerloq/config && npm run build --workspace=@nerloq/api && npm run build --workspace=@nerloq/web",
+    "build": "npm run clean && npm run build --workspace=@nerloq/shared && npm run build --workspace=@nerloq/validation && npm run build --workspace=@nerloq/config && npm run build --workspace=@nerloq/api && npm run build --workspace=@nerloq/web",
     "build:web": "npm run build --workspace=@nerloq/web",
     "build:api": "npm run build --workspace=@nerloq/api",
     "start": "npm run start --workspace=@nerloq/api",
     "typecheck": "npm run typecheck --workspace=@nerloq/shared && npm run typecheck --workspace=@nerloq/validation && npm run typecheck --workspace=@nerloq/config && npm run typecheck --workspace=@nerloq/api && npm run typecheck --workspace=@nerloq/web",
     "lint": "npm run lint --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "clean": "npm run clean --workspaces --if-present"
+    "clean": "npm run clean --workspaces --if-present",
+    "start:video-worker": "node apps/api/dist/workers/video-processing.worker.js",
+    "migrate:unmuted-default": "node --env-file-if-exists=.env scripts/migrations/20261210-unmuted-video-default.mjs"
   },
   "dependencies": {
     "@fastify/cookie": "^11.0.2",

@@ -1,4 +1,4 @@
-import mongoose, { type HydratedDocument, type Model } from "mongoose";
+import mongoose, { type HydratedDocument, type Model, type Types } from "mongoose";
 import type { AccountStatus, UserRole } from "@nerloq/shared";
 
 export interface UserRecord {
@@ -16,6 +16,9 @@ export interface UserRecord {
   followerCount: number;
   followingCount: number;
   videoCount: number;
+  managedByUserId?: Types.ObjectId | null;
+  managedCategory?: string | null;
+  isManagedAccount?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -38,6 +41,9 @@ const userSchema = new mongoose.Schema<UserRecord>(
     followerCount: { type: Number, default: 0, min: 0, required: true },
     followingCount: { type: Number, default: 0, min: 0, required: true },
     videoCount: { type: Number, default: 0, min: 0, required: true },
+    managedByUserId: { type: mongoose.Schema.Types.ObjectId, ref: "NerloqUser", default: null, index: true },
+    managedCategory: { type: String, default: null, maxlength: 80 },
+    isManagedAccount: { type: Boolean, default: false, required: true, index: true },
   },
   { timestamps: true, versionKey: false },
 );
